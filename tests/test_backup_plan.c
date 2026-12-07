@@ -4832,6 +4832,8 @@ static void test_open_application_settings_are_backed_up_last(int portable)
     char *outputs[] = { unanswered, again, anyway };
     int rcs[3];
     int saved[3];
+    // With the progress line shown, as on a terminal.
+    backup_test_set_progress_hook(record_backup_progress, NULL);
     for (int run = 0; run < 3; run++)
     {
         fresh_mkdtemp(target, sizeof(target), "plan_target");
@@ -4845,6 +4847,7 @@ static void test_open_application_settings_are_backed_up_last(int portable)
         saved[run] = saved[run] && file_text_is(payload, "{}");
         remove_tree(target);
     }
+    backup_test_set_progress_hook(NULL, NULL);
     writer_apps_test_set_proc_root("/nonexistent/migr-test-proc");
     fresh_mkdtemp(target, sizeof(target), "plan_target");
     int closed_rc = run_backup_capturing_input(target, BACKUP_EXPLICIT_PATHS,
@@ -5407,8 +5410,11 @@ static void test_update_makes_room_when_full(int portable)
     join_path(to, sizeof(to), r1, "A");
     check(rename(path, to) == 0, "fixture: move a folder to another root");
     backup_test_fail_content_writes(ENOSPC, 1);
+    // With the progress line shown, as on a terminal.
+    backup_test_set_progress_hook(record_backup_progress, NULL);
     int room_rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths,
                                        output, sizeof(output));
+    backup_test_set_progress_hook(NULL, NULL);
     char old_copy[PATH_MAX], new_copy[PATH_MAX];
     join_path(old_copy, sizeof(old_copy), container, "data/r2/A");
     join_path(new_copy, sizeof(new_copy), container, "data/r1/A/file.txt");
