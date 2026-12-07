@@ -5260,6 +5260,47 @@ static void test_update_lists_unreadable_items(int portable)
     remove_tree(home);
 }
 
+// An update without --include-self or --include-network-config clears what
+// stands at their places in the backup, as made by hand: a folder named
+// migr, a file named network, an empty folder within a backend's.
+static void test_update_clears_hand_made_leftovers(void)
+{
+    printf(BLUE "::" NC " production: an update clears what stands where the optional extras go\n");
+    char home[PATH_MAX], target[PATH_MAX], dir[PATH_MAX], file[PATH_MAX];
+    fresh_mkdtemp(home, sizeof(home), "plan_home");
+    setenv("HOME", home, 1);
+    join_path(dir, sizeof(dir), home, "notes");
+    mkdir_p(dir);
+    join_path(file, sizeof(file), dir, "file.txt");
+    write_file(file, "content");
+    fresh_mkdtemp(target, sizeof(target), "plan_target");
+
+    dry_run = 0;
+    char *paths[] = { dir, NULL };
+    char output[8192], container[PATH_MAX], self[PATH_MAX], network[PATH_MAX];
+    int ok = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths,
+                                  output, sizeof(output)) == 0 &&
+             find_container_dir(target, container, sizeof(container));
+    join_path(self, sizeof(self), container, "migr");
+    join_path(network, sizeof(network), container, "network");
+    check(ok && mkdir(self, 0755) == 0, "fixture: a folder named migr");
+    write_file(network, "not a folder");
+    int rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths,
+                                  output, sizeof(output));
+    check(rc == 0 && access(self, F_OK) != 0 && access(network, F_OK) != 0,
+          "a folder named migr and a file named network are removed");
+
+    char inner[PATH_MAX];
+    join_path(inner, sizeof(inner), network, "NetworkManager/folder");
+    mkdir_p(inner);
+    rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths, output,
+                              sizeof(output));
+    check(rc == 0 && access(network, F_OK) != 0,
+          "network configuration with an empty folder inside is removed");
+    remove_tree(target);
+    remove_tree(home);
+}
+
 static void test_backup_updates_in_place(int portable)
 {
     printf(BLUE "::" NC " production: a second %s backup updates the first in place\n",
@@ -7280,6 +7321,7 @@ int main(void)
     test_sudo_backup_belongs_to_invoker();
     test_backup_updates_in_place(0);
     test_backup_updates_in_place(1);
+    test_update_clears_hand_made_leftovers();
     test_update_lists_unreadable_items(0);
     test_update_lists_unreadable_items(1);
     test_update_asks_before_removing(0);
