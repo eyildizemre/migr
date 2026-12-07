@@ -2665,6 +2665,27 @@ EOF
         exit 1
     fi
 
+    # Names apart only in a letter outside ASCII are measured on the
+    # destination; two roots the casefold folder takes for one are refused.
+    local roots_home="$TEST_DIR/casefold_roots"
+    local folded_target="$casefold_home/backup"
+    mkdir -p "$roots_home/Ä" "$roots_home/ä"
+    local folded_out folded_rc
+    set +e
+    folded_out=$(env HOME="$roots_home" "$MIGR" backup "$folded_target" \
+        "$roots_home/Ä" "$roots_home/ä" 2>&1)
+    folded_rc=$?
+    set -e
+    if [ "$folded_rc" -eq 2 ] &&
+       [[ "$folded_out" == *"collides with"*"on this case-insensitive destination"* ]] &&
+       [ -z "$(ls -A "$folded_target" 2>/dev/null)" ]; then
+        echo -e "  ${GREEN}✓${NC} Casefold destination refuses two roots it takes for one."
+    else
+        echo -e "  ${RED}✗${NC} Casefold destination did not refuse the folded roots"
+        echo "  exit=$folded_rc output: $folded_out"
+        exit 1
+    fi
+
     if ! umount "$mount_point" 2>/dev/null; then
         echo -e "  ${RED}✗${NC} Could not unmount the casefold test image."
         exit 1
