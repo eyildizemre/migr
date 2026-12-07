@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -623,6 +624,30 @@ static void test_run_log(void)
     run_log_finish(1);
     check(started && attached != 0 && access(made, F_OK) != 0,
           "a log that cannot be created takes back the folders made for it");
+
+    // A folder made for the log but not recorded is taken back at once:
+    // the limit leaves room for the walk's descriptor and the new folder's,
+    // not for the one that records it.
+    struct rlimit saved_limit;
+    int lowest[3];
+    started = run_log_start(1, argv) == 0;
+    for (int index = 0; index < 3; index++)
+        lowest[index] = dup(STDIN_FILENO);
+    for (int index = 0; index < 3; index++)
+        close(lowest[index]);
+    int limited = getrlimit(RLIMIT_NOFILE, &saved_limit) == 0 &&
+                  lowest[2] > lowest[1] && lowest[1] > lowest[0] &&
+                  lowest[0] >= 0 &&
+                  setrlimit(RLIMIT_NOFILE,
+                            &(struct rlimit){ (rlim_t)lowest[2],
+                                              saved_limit.rlim_max }) == 0;
+    attached = run_log_attach(base_fd, "made", "restore", (uid_t)-1,
+                              (gid_t)-1);
+    if (limited)
+        setrlimit(RLIMIT_NOFILE, &saved_limit);
+    run_log_finish(1);
+    check(started && limited && attached != 0 && access(made, F_OK) != 0,
+          "a folder made for the log that cannot be recorded is taken back");
 
     close(base_fd);
     char command[PATH_MAX + 16];

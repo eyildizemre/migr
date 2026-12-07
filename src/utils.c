@@ -1390,10 +1390,22 @@ static int run_log_open_dir(int base_fd, const char *dir, uid_t uid, gid_t gid)
         {
             /* Best effort: a folder left to root still takes the log. */
         }
-        if (created && run_log.created_count < RUN_LOG_DEPTH_MAX)
+        if (created)
         {
+            // A folder that cannot be recorded could not be taken back at
+            // the end: it is removed now, and the run goes without a log.
+            int parent = run_log.created_count < RUN_LOG_DEPTH_MAX
+                ? dup_cloexec(current) : -1;
+            if (parent < 0)
+            {
+                if (next >= 0)
+                    close(next);
+                (void)unlinkat(current, component, AT_REMOVEDIR);
+                close(current);
+                return -1;
+            }
             size_t slot = run_log.created_count++;
-            run_log.created_parent_fd[slot] = dup_cloexec(current);
+            run_log.created_parent_fd[slot] = parent;
             snprintf(run_log.created_name[slot],
                      sizeof(run_log.created_name[slot]), "%s", component);
         }
