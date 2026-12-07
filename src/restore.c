@@ -3960,6 +3960,38 @@ static void restore_v1(const char *source, int source_root_fd,
     }
 }
 
+// The steps after a restore has written the files that need them in
+// place: podman's layers file, SELinux labels, and the dconf settings.
+static void restore_after_files_applied(const Manifest *m, const char *home,
+                                        int home_fd,
+                                        const char *const *xdg_dirs,
+                                        int leave_out_containers,
+                                        int dconf_database_fd, int *had_error)
+{
+    if (leave_out_containers)
+        restore_podman_layers_json(home_fd, had_error);
+    restore_selinux_label_roots(m, home, xdg_dirs, had_error);
+    restore_dconf_settings(dconf_database_fd, home_fd, m, home, xdg_dirs,
+                           had_error);
+}
+
+// The steps after the files that a dry run previews too: the network
+// configuration, the system lists, and what is left to do by hand.
+static void restore_after_files(int source_root_fd, int home_fd,
+                                int has_network_config,
+                                const struct stat *keyring_before,
+                                const OwnerMap *owner_map,
+                                const PodmanContainers *left_out_containers,
+                                RestoreTodo *todo, int *had_error)
+{
+    if (has_network_config)
+        restore_network_config(source_root_fd, had_error);
+    restore_system_lists(source_root_fd, todo, had_error);
+    restore_login_keyring_todo(home_fd, keyring_before, todo->stream);
+    restore_subid_todo(owner_map, todo->stream);
+    restore_containers_todo(left_out_containers, todo->stream);
+}
+
 // A portable backup is replayed from its journal; releases the manifest,
 // home_fd, and source_root_fd before it returns.
 static int restore_portable(const char *source, int source_root_fd,
@@ -4065,26 +4097,14 @@ static int restore_portable(const char *source, int source_root_fd,
     int applied = outcome == PORTABLE_RESTORE_COMPLETE ||
                   outcome == PORTABLE_RESTORE_VERIFICATION_FAILED;
     if (applied)
-    {
-        if (leave_out_containers)
-            restore_podman_layers_json(home_fd, &had_portable_error);
-        restore_selinux_label_roots(m, home,
+        restore_after_files_applied(m, home, home_fd,
                                     (const char *const *)xdg_dirs,
+                                    leave_out_containers, dconf_database_fd,
                                     &had_portable_error);
-        restore_dconf_settings(dconf_database_fd, home_fd, m, home,
-                               (const char *const *)xdg_dirs,
-                               &had_portable_error);
-    }
-    // A dry run previews these, as a native restore's does.
     if (applied || outcome == PORTABLE_RESTORE_DRY_RUN)
-    {
-        if (m->has_network_config)
-            restore_network_config(source_root_fd, &had_portable_error);
-        restore_system_lists(source_root_fd, &todo, &had_portable_error);
-        restore_login_keyring_todo(home_fd, keyring_before, todo.stream);
-        restore_subid_todo(&request.owner_map, todo.stream);
-        restore_containers_todo(&left_out_containers, todo.stream);
-    }
+        restore_after_files(source_root_fd, home_fd, m->has_network_config,
+                            keyring_before, &request.owner_map,
+                            &left_out_containers, &todo, &had_portable_error);
     if (dconf_database_fd >= 0)
         close(dconf_database_fd);
     printf("\n");
@@ -4457,12 +4477,10 @@ static int restore_native(const char *source, int source_root_fd,
         const char *xdg_dirs[XDG_KEY_COUNT];
         native_xdg_dirs(m, &target_map, xdg_dirs);
         restore_native_rewrite_home(home_fd, home, m, xdg_dirs, &had_error);
-        if (leave_out_containers)
-            restore_podman_layers_json(home_fd, &had_error);
-        restore_selinux_label_roots(m, home, xdg_dirs, &had_error);
         int dconf_database_fd = native_dconf_database_fd(source_root_fd, m);
-        restore_dconf_settings(dconf_database_fd, home_fd, m, home, xdg_dirs,
-                               &had_error);
+        restore_after_files_applied(m, home, home_fd, xdg_dirs,
+                                    leave_out_containers, dconf_database_fd,
+                                    &had_error);
         if (dconf_database_fd >= 0)
             close(dconf_database_fd);
     }
@@ -4472,12 +4490,10 @@ static int restore_native(const char *source, int source_root_fd,
         const char *legacy_home = home;
         restore_selinux_labels(&legacy_home, 1, &had_error);
     }
-    if (mst == MANIFEST_STATUS_VALID && m->has_network_config)
-        restore_network_config(source_root_fd, &had_error);
-    restore_system_lists(source_root_fd, &todo, &had_error);
-    restore_login_keyring_todo(home_fd, keyring_before, todo.stream);
-    restore_subid_todo(&ctx.owner_map, todo.stream);
-    restore_containers_todo(&left_out.containers, todo.stream);
+    restore_after_files(source_root_fd, home_fd,
+                        mst == MANIFEST_STATUS_VALID && m->has_network_config,
+                        keyring_before, &ctx.owner_map, &left_out.containers,
+                        &todo, &had_error);
 
     printf("\n");
     char item_phrase[64];
