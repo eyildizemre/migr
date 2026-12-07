@@ -4925,6 +4925,17 @@ static void test_update_takes_another_installs_backup_on_yes(int portable)
                                         sizeof(container)) &&
                      mark_as_another_install(container);
         write_file(file, "second, longer");
+        if (answer_yes)
+        {
+            dry_run = 1;
+            int dry_rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS,
+                                              paths, output, sizeof(output));
+            dry_run = 0;
+            check(marked && dry_rc == 0 &&
+                      strstr(output, "Would ask whether to update") != NULL &&
+                      strstr(output, "taken on another install") != NULL,
+                  "a dry run says it would ask");
+        }
         int rc = run_backup_capturing_input(
             target, BACKUP_EXPLICIT_PATHS, paths, 0, 0,
             answer_yes ? "y\n" : "", output, sizeof(output));
