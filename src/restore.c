@@ -1301,10 +1301,11 @@ static void restore_selinux_labels(const char *const *paths, size_t count,
         }
     }
     if (too_long != 0)
-        print_warning("Warning: %zu restored path%s too long for restorecon "
-                      "keep%s the SELinux label of %s folder.\n", too_long,
+        print_warning("Warning: %zu restored path%s too long for restorecon; "
+                      "%s the SELinux label of %s.\n", too_long,
                       too_long == 1 ? " is" : "s are",
-                      too_long == 1 ? "s" : "", too_long == 1 ? "its" : "their");
+                      too_long == 1 ? "it keeps" : "they keep",
+                      too_long == 1 ? "its folder" : "their folders");
     free(list.data);
 }
 

@@ -4442,7 +4442,8 @@ static void test_restore_relabel_names_paths_too_long(void)
     check(rc == 0 && strstr(record, documents) != NULL,
           "the XDG folder is relabelled");
     check(strstr(output, "Warning: 1 restored path is too long for "
-                         "restorecon") != NULL,
+                         "restorecon; it keeps the SELinux label of its "
+                         "folder.") != NULL,
           "the path restorecon cannot take is counted");
 
     char deep[PATH_MAX];
