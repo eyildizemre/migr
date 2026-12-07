@@ -4897,6 +4897,46 @@ static void test_open_application_settings_are_backed_up_last(int portable)
     remove_tree(home);
 }
 
+// Every root inside an open application's settings waits, and the
+// announcement lists them all.
+static void test_open_application_defers_several_roots(void)
+{
+    printf(BLUE "::" NC " production: an open application's settings in several roots are all named\n");
+    char home[PATH_MAX], target[PATH_MAX], proc_root[PATH_MAX];
+    char roots[3][PATH_MAX];
+    const char *names[] = { ".config/Code/User", ".config/Code/Backups",
+                            ".config/Code/logs" };
+    fresh_mkdtemp(home, sizeof(home), "plan_home");
+    setenv("HOME", home, 1);
+    for (int i = 0; i < 3; i++)
+    {
+        join_path(roots[i], sizeof(roots[i]), home, names[i]);
+        mkdir_p(roots[i]);
+    }
+    join_path(proc_root, sizeof(proc_root), home, "fake-proc");
+    write_fake_process(proc_root, "4242", "code");
+    fresh_mkdtemp(target, sizeof(target), "plan_target");
+
+    dry_run = 0;
+    writer_apps_test_set_proc_root(proc_root);
+    char *paths[] = { roots[0], roots[1], roots[2], NULL };
+    char output[16384];
+    int rc = run_backup_capturing_input(target, BACKUP_EXPLICIT_PATHS, paths,
+                                        0, 0, "c\n", output, sizeof(output));
+    writer_apps_test_set_proc_root("/nonexistent/migr-test-proc");
+
+    // In the plan's order, which sorts them.
+    char expected[4 * PATH_MAX];
+    snprintf(expected, sizeof(expected),
+             "Visual Studio Code is open, so %s, %s and %s are backed up "
+             "last, after everything else; close it before then.\n",
+             roots[1], roots[0], roots[2]);
+    check(rc == 0 && strstr(output, expected) != NULL,
+          "all three are named, joined by a comma and an and");
+    remove_tree(target);
+    remove_tree(home);
+}
+
 // Makes container's backup look taken on another machine.
 static int mark_as_another_install(const char *container)
 {
@@ -7217,6 +7257,7 @@ int main(void)
     test_update_recaptures_a_recreated_folder(1);
     test_open_application_settings_are_backed_up_last(0);
     test_open_application_settings_are_backed_up_last(1);
+    test_open_application_defers_several_roots();
     test_backup_leaves_another_install_alone();
     test_backup_names_a_partial_left_without_a_manifest();
     test_failed_update_keeps_the_finished_backup();
