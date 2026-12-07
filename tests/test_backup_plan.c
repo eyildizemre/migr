@@ -4037,6 +4037,39 @@ static void test_portable_prescan_failure_diagnostics(void)
     remove_tree(home);
 }
 
+// A portable backup restores every root into the home; a path outside it
+// has nowhere to go back to, in a dry run as in a live one.
+static void test_portable_refuses_a_root_outside_the_home(void)
+{
+    printf(BLUE "::" NC " production: a portable backup refuses a path outside the home\n");
+    char home[PATH_MAX], outside[PATH_MAX], target[PATH_MAX];
+    fresh_mkdtemp(home, sizeof(home), "plan_outside_root_home");
+    setenv("HOME", home, 1);
+    fresh_mkdtemp(outside, sizeof(outside), "plan_outside_root");
+    fresh_mkdtemp(target, sizeof(target), "plan_outside_root_target");
+    char *paths[] = { outside, NULL };
+    const char *refusal = "portable capture cannot carry an external "
+                          "(manual-native) root's restore address";
+    char output[8192];
+
+    backup_test_force_portable_representation(1);
+    for (int dry = 1; dry >= 0; dry--)
+    {
+        dry_run = dry;
+        int rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths,
+                                      output, sizeof(output));
+        check(rc == 2 && directory_empty(target) &&
+                  strstr(output, refusal) != NULL,
+              dry ? "a dry run refuses it" : "a live run refuses it and "
+                                             "creates nothing");
+    }
+    dry_run = 0;
+    backup_test_force_portable_representation(0);
+    remove_tree(target);
+    remove_tree(outside);
+    remove_tree(home);
+}
+
 // Counts the target's published (".partial"-less) and in-progress containers.
 static void count_containers(const char *target, int *published, int *partial)
 {
@@ -7140,6 +7173,7 @@ int main(void)
     test_dry_run_without_network_configuration();
     test_native_backup_of_a_tree_past_path_max();
     test_portable_prescan_failure_diagnostics();
+    test_portable_refuses_a_root_outside_the_home();
     test_portable_sidecar_readback();
     test_vscode_extension_snapshot();
     test_format_duration();
