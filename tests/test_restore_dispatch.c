@@ -6694,6 +6694,10 @@ static void test_network_config_restore_portable(void)
                   NULL &&
               access(dest_dir, F_OK) != 0,
           "a portable dry run previews the connection files and writes none");
+    check(strstr(output, "packages.txt not found, skipping package "
+                         "restore.") != NULL,
+          "a portable dry run previews the system lists, as a native one "
+          "does");
 
     dry_run = 0;
     rc = run_restore_capturing_with_input(source, "y\n", output,

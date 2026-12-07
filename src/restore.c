@@ -4167,11 +4167,12 @@ int restore_with_options(const char *source, const RestoreOptions *options)
         restore_progress_finish_phase(&progress_phase);
 
         int had_portable_error = 0;
-        if (outcome == PORTABLE_RESTORE_COMPLETE ||
-            outcome == PORTABLE_RESTORE_VERIFICATION_FAILED)
+        // Every entry was applied, so the dependent steps still run even
+        // when verification found differences; those are reported below.
+        int applied = outcome == PORTABLE_RESTORE_COMPLETE ||
+                      outcome == PORTABLE_RESTORE_VERIFICATION_FAILED;
+        if (applied)
         {
-            // Every entry was applied, so the dependent steps still run even
-            // when verification found differences; those are reported below.
             if (leave_out_containers)
                 restore_podman_layers_json(home_fd, &had_portable_error);
             restore_selinux_label_roots(&m, home,
@@ -4180,6 +4181,10 @@ int restore_with_options(const char *source, const RestoreOptions *options)
             restore_dconf_settings(dconf_database_fd, home_fd, &m, home,
                                    (const char *const *)xdg_dirs,
                                    &had_portable_error);
+        }
+        // A dry run previews these, as a native restore's does.
+        if (applied || outcome == PORTABLE_RESTORE_DRY_RUN)
+        {
             if (m.has_network_config)
                 restore_network_config(source_root_fd, &had_portable_error);
             restore_system_lists(source_root_fd, &todo, &had_portable_error);
@@ -4187,9 +4192,6 @@ int restore_with_options(const char *source, const RestoreOptions *options)
             restore_subid_todo(&request.owner_map, todo.stream);
             restore_containers_todo(&left_out_containers, todo.stream);
         }
-        else if (outcome == PORTABLE_RESTORE_DRY_RUN &&
-                 m.has_network_config)
-            restore_network_config(source_root_fd, &had_portable_error);
         if (dconf_database_fd >= 0)
             close(dconf_database_fd);
         printf("\n");
