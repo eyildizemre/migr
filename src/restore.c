@@ -3960,6 +3960,565 @@ static void restore_v1(const char *source, int source_root_fd,
     }
 }
 
+// A portable backup is replayed from its journal; releases the manifest,
+// home_fd, and source_root_fd before it returns.
+static int restore_portable(const char *source, int source_root_fd,
+                            const char *home, int home_fd, Manifest *m,
+                            const struct stat *keyring_before,
+                            int skip_content_verification)
+{
+    char *xdg_dirs[XDG_RESTORE_COUNT] = {0};
+    int has_xdg_root = 0;
+    for (int index = 0; index < m->root_count; index++)
+        if (m->roots[index].policy == ROOT_POLICY_XDG)
+        {
+            has_xdg_root = 1;
+            break;
+        }
+    if (has_xdg_root &&
+        xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
+                    XDG_RESTORE_COUNT) != 0)
+    {
+        xdg_resolve_print_error(home);
+        free_xdg_dirs(xdg_dirs);
+        manifest_free(m);
+        close(home_fd);
+        close(source_root_fd);
+        return MIGR_EXIT_FAILURE;
+    }
+
+    int dconf_database_fd = -1;
+    RestoreTodo todo = {0};
+    RestoreDeferral deferral = {0};
+    PodmanContainers left_out_containers = {0};
+    int leave_out_containers = restore_leaves_out_containers(m, home);
+    restore_defer_running_writers(&deferral);
+    RestoreConfirmation confirmation = {
+        .deferral = &deferral,
+        .source = source,
+        .skip_content_verification = skip_content_verification,
+        .update_first = restore_update_first(source_root_fd)
+    };
+    PortableRestoreRequest request = {
+        .source_container_fd = source_root_fd,
+        .manifest = m,
+        .destination_home_fd = home_fd,
+        .destination_home_path = home,
+        .destination_timestamp_policy = {0},
+        .owner_map = restore_owner_map(m),
+        .skip_content_verification = skip_content_verification,
+        // The desktop run checked the payload before handing over (D89).
+        .backup_checked = console_restore_service(),
+        .confirm = restore_confirm,
+        .confirm_context = &confirmation,
+        .before_deferred = restore_before_deferred,
+        .before_deferred_context = &deferral,
+        .dconf_database_fd_out = &dconf_database_fd,
+        .dconf_loads_into_session = dconf_restore_session_loads(),
+        .session_running = dconf_restore_session_running(),
+        .left_out_containers =
+            leave_out_containers ? &left_out_containers : NULL
+    };
+    for (int index = 0; index < XDG_RESTORE_COUNT; index++)
+        request.destination_xdg_dirs[index] = xdg_dirs[index];
+    BackupCaptureReport capture_report;
+    backup_capture_report_init(&capture_report);
+    capture_report.sync_interval_bytes = BACKUP_SYNC_INTERVAL_BYTES;
+    RestoreProgressDisplay progress_display = {0};
+    int progress_installed = 0;
+    if (restore_progress_should_install())
+    {
+        capture_report.progress_cb = restore_report_progress;
+        capture_report.progress_userdata = &progress_display;
+        if (progress_ticker_start(&progress_display.ticker,
+                                  restore_ticker_redraw,
+                                  &progress_display) != 0)
+            print_warning("  Warning: progress stall redraw is unavailable: %s\n",
+                          strerror(errno));
+        progress_installed = 1;
+    }
+    request.capture_report = &capture_report;
+    RestoreProgressPhase progress_phase = {
+        .report = &capture_report,
+        .display = &progress_display,
+        .ticker_installed = &progress_installed
+    };
+    request.before_content_verification =
+        restore_before_content_verification;
+    request.before_content_verification_context = &progress_phase;
+    if (deferral.count != 0)
+    {
+        request.deferred_paths = deferral.paths;
+        request.deferred_path_count = deferral.count;
+    }
+    deferral.retire_progress = restore_before_content_verification;
+    deferral.progress = &progress_phase;
+    PortableRestoreReplayReport report;
+    PortableRestoreOutcome outcome =
+        portable_restore_orchestrate_at(&request, &report);
+
+    restore_progress_finish_phase(&progress_phase);
+
+    int had_portable_error = 0;
+    // Every entry was applied, so the dependent steps still run even
+    // when verification found differences; those are reported below.
+    int applied = outcome == PORTABLE_RESTORE_COMPLETE ||
+                  outcome == PORTABLE_RESTORE_VERIFICATION_FAILED;
+    if (applied)
+    {
+        if (leave_out_containers)
+            restore_podman_layers_json(home_fd, &had_portable_error);
+        restore_selinux_label_roots(m, home,
+                                    (const char *const *)xdg_dirs,
+                                    &had_portable_error);
+        restore_dconf_settings(dconf_database_fd, home_fd, m, home,
+                               (const char *const *)xdg_dirs,
+                               &had_portable_error);
+    }
+    // A dry run previews these, as a native restore's does.
+    if (applied || outcome == PORTABLE_RESTORE_DRY_RUN)
+    {
+        if (m->has_network_config)
+            restore_network_config(source_root_fd, &had_portable_error);
+        restore_system_lists(source_root_fd, &todo, &had_portable_error);
+        restore_login_keyring_todo(home_fd, keyring_before, todo.stream);
+        restore_subid_todo(&request.owner_map, todo.stream);
+        restore_containers_todo(&left_out_containers, todo.stream);
+    }
+    if (dconf_database_fd >= 0)
+        close(dconf_database_fd);
+    printf("\n");
+    switch (outcome)
+    {
+        case PORTABLE_RESTORE_COMPLETE:
+        {
+            char item_phrase[64];
+            format_item_count_phrase(item_phrase, sizeof(item_phrase),
+                                     report.applied_count, "restored");
+            if (had_portable_error)
+                printf("Restore finished with errors: %s, an optional restore step failed\n",
+                       item_phrase);
+            else
+                print_success("Restore complete: %s\n", item_phrase);
+            if (report.verification_changed_count != 0)
+                printf("%zu of them %s changed afterwards by other "
+                       "programs (listed above).\n",
+                       report.verification_changed_count,
+                       report.verification_changed_count == 1 ? "was"
+                                                              : "were");
+            break;
+        }
+        case PORTABLE_RESTORE_DRY_RUN:
+        {
+            char item_phrase[64];
+            format_item_count_phrase(item_phrase, sizeof(item_phrase),
+                                     report.live_count,
+                                     "would be restored");
+            if (had_portable_error)
+                printf("Dry run finished with errors: %s, an optional restore step failed\n",
+                       item_phrase);
+            else
+                printf("Dry run complete: %s\n", item_phrase);
+            break;
+        }
+        case PORTABLE_RESTORE_CANCELLED:
+            if (confirmation.handed_over == 0)
+                printf("Cancelled.\n");
+            break;
+        case PORTABLE_RESTORE_VERIFICATION_FAILED:
+        {
+            char item_phrase[64];
+            format_item_count_phrase(item_phrase, sizeof(item_phrase),
+                                     report.applied_count, "restored");
+            printf("Restore finished with errors: %s, %zu differ%s from "
+                   "the backup (listed above)\n",
+                   item_phrase, report.verification_failed_count,
+                   report.verification_failed_count == 1 ? "s" : "");
+            break;
+        }
+        case PORTABLE_RESTORE_ERROR:
+        default:
+        {
+            char reason[256];
+            char detail[sizeof(reason) + 4U] = "";
+            if (replay_failure_reason_format(&report, reason,
+                                             sizeof(reason)) == 1)
+                (void)snprintf(detail, sizeof(detail), " (%s)", reason);
+            if (report.failed_root_id[0] != '\0')
+                printf("Restore finished with errors at %s:%s: %zu applied, %zu failed%s\n",
+                       report.failed_root_id,
+                       report.failed_logical_path[0] != '\0'
+                           ? report.failed_logical_path : ".",
+                       report.applied_count, report.failed_count, detail);
+            else
+                printf("Restore finished with errors: %zu applied, %zu failed%s\n",
+                       report.applied_count, report.failed_count, detail);
+            break;
+        }
+    }
+    if (report.preserved_local_state_count != 0)
+        printf("Left %zu locally authoritative destination file%s "
+               "untouched.\n",
+               report.preserved_local_state_count,
+               report.preserved_local_state_count == 1 ? "" : "s");
+    if (report.live_state_kept_count != 0)
+        printf("Left %zu file%s that running desktop services had "
+               "already written in place.\n",
+               report.live_state_kept_count,
+               report.live_state_kept_count == 1 ? "" : "s");
+    if (report.deferred_skipped_count != 0)
+        printf("Left out %zu settings file%s of applications that stayed "
+               "open; close them and run the same restore again to put "
+               "%s back.\n",
+               report.deferred_skipped_count,
+               report.deferred_skipped_count == 1 ? "" : "s",
+               report.deferred_skipped_count == 1 ? "it" : "them");
+    if (report.left_out_count != 0)
+        printf("Left out %zu item%s of podman's container state, which "
+               "would not work on this system.\n", report.left_out_count,
+               report.left_out_count == 1 ? "" : "s");
+    if (report.skipped_security_xattr_count != 0)
+        printf("Skipped %zu security.* attribute(s) that the destination "
+               "could not apply.\n",
+               report.skipped_security_xattr_count);
+    restore_todo_finish(&todo, source);
+    podman_containers_free(&left_out_containers);
+    free_xdg_dirs(xdg_dirs);
+    manifest_free(m);
+    close(home_fd);
+    close(source_root_fd);
+    if (outcome == PORTABLE_RESTORE_ERROR ||
+        outcome == PORTABLE_RESTORE_VERIFICATION_FAILED ||
+        had_portable_error || confirmation.handed_over < 0)
+        return MIGR_EXIT_FAILURE;
+    // Items another program changed after restore are not failures, but
+    // like a backup whose source changed, the run says so (D67).
+    return report.verification_changed_count != 0 ? MIGR_EXIT_CHANGED
+                                                  : MIGR_EXIT_OK;
+}
+
+// A native backup, versioned (mst MANIFEST_STATUS_VALID) or from before
+// manifests, is copied back tree by tree; releases the manifest,
+// home_fd, and source_root_fd before it returns.
+static int restore_native(const char *source, int source_root_fd,
+                          const char *home, int home_fd, ManifestStatus mst,
+                          Manifest *m, const struct stat *keyring_before,
+                          int skip_content_verification)
+{
+    if (mst == MANIFEST_STATUS_VALID &&
+        validate_v1_payloads(source_root_fd, m) != 0)
+    {
+        manifest_free(m);
+        close(home_fd);
+        close(source_root_fd);
+        return MIGR_EXIT_FAILURE;
+    }
+
+    // The destination map walks the whole payload, which takes a while from
+    // a USB drive: the line that counts the metadata inventory counts it too.
+    InventoryProgress inventory_progress = {0};
+    int show_inventory =
+        isatty(STDOUT_FILENO) &&
+        clock_gettime(CLOCK_MONOTONIC, &inventory_progress.started_at) == 0;
+    RestoreTargetMap target_map = {0};
+    if (mst == MANIFEST_STATUS_VALID &&
+        restore_target_map_build(source_root_fd, home, home_fd, m,
+                                 &target_map,
+                                 show_inventory ? inventory_progress_item
+                                                : NULL,
+                                 &inventory_progress) != 0)
+    {
+        restore_target_map_free(&target_map);
+        manifest_free(m);
+        close(home_fd);
+        close(source_root_fd);
+        return MIGR_EXIT_FAILURE;
+    }
+
+    CloneContext ctx = {
+        .operation = CLONE_RESTORE,
+        .representation = CLONE_NATIVE_TREE,
+        .owner_map = mst == MANIFEST_STATUS_VALID ? restore_owner_map(m)
+                                                 : (OwnerMap){0}
+    };
+    BackupCaptureReport capture_report;
+    backup_capture_report_init(&capture_report);
+    capture_report.sync_interval_bytes = BACKUP_SYNC_INTERVAL_BYTES;
+    NativeRestoreEstimate restore_estimate;
+    native_restore_estimate_init(&restore_estimate);
+    MetadataProfiles metadata_profiles;
+    metadata_profiles_init(&metadata_profiles);
+    RestoreTimestampAnchors timestamp_anchors;
+    restore_timestamp_anchors_init(&timestamp_anchors);
+    RestoreProgressDisplay progress_display = {0};
+    int progress_installed = 0;
+    RestoreProgressPhase progress_phase = {
+        .report = &capture_report,
+        .display = &progress_display,
+        .ticker_installed = &progress_installed
+    };
+    RestoreDeferral open_settings = {
+        .retire_progress = restore_before_content_verification,
+        .progress = &progress_phase
+    };
+    NativeDeferral deferral = { .settings = &open_settings };
+    RestoreTodo todo = {0};
+    int left_out_deferred = 0;
+    int result = MIGR_EXIT_FAILURE;
+    NativeLeftOut left_out = {0};
+    int leave_out_containers = mst == MANIFEST_STATUS_VALID &&
+                               restore_leaves_out_containers(m, home);
+    if (leave_out_containers)
+    {
+        if (native_left_out_build(source_root_fd, m, &left_out) != 0)
+        {
+            print_error("Error: Could not read the backup's podman state: "
+                        "%s\n", strerror(errno));
+            goto cleanup;
+        }
+        ctx.left_out_paths = (const char *const *)left_out.paths;
+        ctx.left_out_count = left_out.count;
+    }
+
+    if (show_inventory)
+    {
+        restore_estimate.on_item = inventory_progress_item;
+        restore_estimate.on_item_context = &inventory_progress;
+    }
+    RestoreNativeStatus metadata_inventory_status;
+    if (mst == MANIFEST_STATUS_VALID)
+        metadata_inventory_status = restore_v1_metadata_inventory(
+            source_root_fd, m, &target_map, &ctx, &metadata_profiles,
+            &timestamp_anchors, &restore_estimate);
+    else
+        metadata_inventory_status = restore_legacy_metadata_inventory(
+            source, source_root_fd, home, home_fd, &ctx, &metadata_profiles,
+            &timestamp_anchors, &restore_estimate);
+    if (restore_estimate.on_item != NULL &&
+        metadata_inventory_status == RESTORE_NATIVE_OK)
+        inventory_progress_render(&inventory_progress, restore_estimate.items,
+                                  1);
+    progress_line_end();
+    int network_config_needs_privilege =
+        mst == MANIFEST_STATUS_VALID && m->has_network_config &&
+        restore_network_config_would_write(source_root_fd);
+    if (metadata_inventory_status != RESTORE_NATIVE_OK)
+    {
+        // Without root, the kernel refuses the no-atime read of a file
+        // another user owns: the restore needs root, which the privilege
+        // refusal says in terms the user can act on (D38).
+        if (metadata_inventory_status != RESTORE_NATIVE_SOURCE_SAFE_READ)
+            print_error("  No destination was changed.\n");
+        else if (restore_privilege_preflight(1, network_config_needs_privilege) == 0)
+            report_source_safe_read_refusal("native restore payload", NULL);
+        native_restore_estimate_free(&restore_estimate);
+        goto cleanup;
+    }
+    int space_refused = restore_space_preflight(
+        home_fd, home, restore_estimate.estimated_bytes,
+        restore_estimate.had_error) != 0;
+    native_restore_estimate_free(&restore_estimate);
+    if (space_refused)
+        goto cleanup;
+    metadata_profiles_report(&metadata_profiles);
+
+    // Runs before consent and before any destination mutation, covering both
+    // v1 and legacy manifests: metadata_inventory_status above already built
+    // metadata_profiles (including foreign_owner_count) for whichever of the
+    // two ran, so this needs no extra pass over the payload. Kept after the
+    // informational metadata_profiles_report() above so a refusal is
+    // preceded by the same privilege-relevant profile detail an accepted
+    // restore would have shown.
+    if (dry_run)
+        restore_privilege_dry_run_note();
+    else if (restore_privilege_preflight(metadata_profiles.foreign_owner_count,
+                                         network_config_needs_privilege) != 0)
+        goto cleanup;
+
+    if (dry_run)
+        printf("Dry run mode enabled. No changes will be made.\n");
+    else
+    {
+        restore_defer_running_writers(&open_settings);
+        RestoreConfirmation confirmation = {
+            .deferral = &open_settings,
+            .source = source,
+            .skip_content_verification = skip_content_verification,
+            .update_first = restore_update_first(source_root_fd)
+        };
+        if (!restore_confirm(&confirmation))
+        {
+            if (confirmation.handed_over == 0)
+                printf("Cancelled.\n");
+            result = confirmation.handed_over < 0 ? MIGR_EXIT_FAILURE
+                                                  : MIGR_EXIT_OK;
+            goto cleanup;
+        }
+    }
+
+    printf("\n");
+
+    int had_error = 0;
+    size_t skipped_security_xattrs = 0;
+
+    if (!dry_run)
+    {
+        int probe_fd = -1;
+        if (restore_timestamp_anchor_probe(&timestamp_anchors, &probe_fd) != 0)
+        {
+            int err = errno;
+            char place[PATH_MAX];
+            describe_path_at(probe_fd, "", place, sizeof(place));
+            print_error("Error: Could not check how precisely %s keeps file "
+                        "times: %s\n", place, strerror(err));
+            print_error("  No destination was changed.\n");
+            goto cleanup;
+        }
+        // ctx's own timestamp_policy_configured/nsec_exact are never read for
+        // an actual apply: restore_item_at() always builds its own
+        // per-destination-anchor copy from timestamp_anchors before using it.
+        MetadataProbeFailure probe_failure;
+        if (metadata_profiles_probe(&metadata_profiles,
+                                    (MetadataTimestampPolicy){
+                                        .nsec_exact = 0,
+                                        .configured = 1
+                                    }, &probe_failure) != 0)
+        {
+            metadata_probe_failure_print(&probe_failure, 0,
+                                         "No destination was changed.");
+            goto cleanup;
+        }
+        ctx.metadata_preflight_done = 1;
+        ctx.inode_map = native_inode_map_create();
+        if (ctx.inode_map == NULL)
+        {
+            print_error("Error: Could not initialize native hardlink restore tracking: %s\n",
+                        strerror(errno));
+            goto cleanup;
+        }
+
+        FailedItem seed_failure = {0};
+        int seed_status = mst == MANIFEST_STATUS_VALID
+            ? seed_native_restore_v1_hardlink_map(
+                  source, source_root_fd, m, &target_map, &ctx,
+                  &timestamp_anchors, &seed_failure)
+            : seed_native_restore_legacy_hardlink_map(
+                  source, source_root_fd, home, home_fd, &ctx,
+                  &timestamp_anchors, &seed_failure);
+        if (seed_status != 0)
+        {
+            print_step_failure(&seed_failure.step,
+                               "Error: Could not find the hardlinks already "
+                               "restored, at %s", seed_failure.path);
+            goto cleanup;
+        }
+    }
+
+    if (restore_progress_should_install())
+    {
+        capture_report.progress_cb = restore_report_progress;
+        capture_report.progress_userdata = &progress_display;
+        if (progress_ticker_start(&progress_display.ticker,
+                                  restore_ticker_redraw,
+                                  &progress_display) != 0)
+            print_warning("  Warning: progress stall redraw is unavailable: %s\n",
+                          strerror(errno));
+        progress_installed = 1;
+    }
+
+    if (mst == MANIFEST_STATUS_VALID)
+    {
+        restore_v1(source, source_root_fd, &ctx, m, &target_map, home_fd,
+                   &had_error, dry_run ? NULL : &deferral,
+                   &timestamp_anchors,
+                   &skipped_security_xattrs, &capture_report,
+                   target_map.order);
+    }
+    else
+    {
+        if (restore_legacy(source, source_root_fd, home, home_fd, &ctx,
+                           &had_error, dry_run ? NULL : &deferral,
+                           &timestamp_anchors,
+                           &skipped_security_xattrs, &capture_report) != 0)
+            goto cleanup;
+    }
+    if (!dry_run)
+        left_out_deferred = restore_native_deferred(
+            &ctx, source_root_fd, home_fd, &deferral, &had_error,
+            &timestamp_anchors, &skipped_security_xattrs, &capture_report);
+
+    restore_progress_finish_phase(&progress_phase);
+
+    native_inode_map_free(ctx.inode_map);
+    ctx.inode_map = NULL;
+
+    if (!dry_run && mst == MANIFEST_STATUS_VALID)
+    {
+        const char *xdg_dirs[XDG_KEY_COUNT];
+        native_xdg_dirs(m, &target_map, xdg_dirs);
+        restore_native_rewrite_home(home_fd, home, m, xdg_dirs, &had_error);
+        if (leave_out_containers)
+            restore_podman_layers_json(home_fd, &had_error);
+        restore_selinux_label_roots(m, home, xdg_dirs, &had_error);
+        int dconf_database_fd = native_dconf_database_fd(source_root_fd, m);
+        restore_dconf_settings(dconf_database_fd, home_fd, m, home, xdg_dirs,
+                               &had_error);
+        if (dconf_database_fd >= 0)
+            close(dconf_database_fd);
+    }
+    else if (mst != MANIFEST_STATUS_VALID)
+    {
+        // An unversioned backup records no roots; its folders are in home.
+        const char *legacy_home = home;
+        restore_selinux_labels(&legacy_home, 1, &had_error);
+    }
+    if (mst == MANIFEST_STATUS_VALID && m->has_network_config)
+        restore_network_config(source_root_fd, &had_error);
+    restore_system_lists(source_root_fd, &todo, &had_error);
+    restore_login_keyring_todo(home_fd, keyring_before, todo.stream);
+    restore_subid_todo(&ctx.owner_map, todo.stream);
+    restore_containers_todo(&left_out.containers, todo.stream);
+
+    printf("\n");
+    char item_phrase[64];
+    format_item_count_phrase(item_phrase, sizeof(item_phrase),
+                             capture_report.items,
+                             dry_run ? "would be restored" : "restored");
+    if (dry_run && had_error)
+        printf("Dry run finished with errors: %s, some items failed validation\n",
+               item_phrase);
+    else if (dry_run)
+        printf("Dry run complete: %s\n", item_phrase);
+    else if (had_error)
+        printf("Restore finished with errors: %s, some items failed\n",
+               item_phrase);
+    else
+        print_success("Restore complete: %s\n", item_phrase);
+    if (left_out_deferred)
+        native_deferral_print_left_out(&deferral);
+    if (skipped_security_xattrs != 0)
+        printf("Skipped %zu security.* attribute(s) that the destination "
+               "could not apply.\n", skipped_security_xattrs);
+    restore_todo_finish(&todo, source);
+    result = had_error ? MIGR_EXIT_FAILURE : MIGR_EXIT_OK;
+
+cleanup:
+    if (progress_installed)
+        restore_progress_stop_ticker(&progress_display);
+    native_left_out_free(&left_out);
+    free(deferral.items);
+    native_inode_map_free(ctx.inode_map);
+    ctx.inode_map = NULL;
+    metadata_profiles_free(&metadata_profiles);
+    restore_timestamp_anchors_free(&timestamp_anchors);
+    if (restore_target_map_free(&target_map) != 0)
+        result = MIGR_EXIT_FAILURE;
+    manifest_free(m);
+    close(home_fd);
+    close(source_root_fd);
+    return result;
+}
+
 int restore_with_options(const char *source, const RestoreOptions *options)
 {
     int skip_content_verification =
@@ -4073,549 +4632,10 @@ int restore_with_options(const char *source, const RestoreOptions *options)
 
     if (mst == MANIFEST_STATUS_VALID &&
         m.representation == CLONE_PORTABLE_SIDECAR)
-    {
-        char *xdg_dirs[XDG_RESTORE_COUNT] = {0};
-        int has_xdg_root = 0;
-        for (int index = 0; index < m.root_count; index++)
-            if (m.roots[index].policy == ROOT_POLICY_XDG)
-            {
-                has_xdg_root = 1;
-                break;
-            }
-        if (has_xdg_root &&
-            xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
-                        XDG_RESTORE_COUNT) != 0)
-        {
-            xdg_resolve_print_error(home);
-            free_xdg_dirs(xdg_dirs);
-            manifest_free(&m);
-            close(home_fd);
-            close(source_root_fd);
-            return MIGR_EXIT_FAILURE;
-        }
-
-        int dconf_database_fd = -1;
-        RestoreTodo todo = {0};
-        RestoreDeferral deferral = {0};
-        PodmanContainers left_out_containers = {0};
-        int leave_out_containers = restore_leaves_out_containers(&m, home);
-        restore_defer_running_writers(&deferral);
-        RestoreConfirmation confirmation = {
-            .deferral = &deferral,
-            .source = source,
-            .skip_content_verification = skip_content_verification,
-            .update_first = restore_update_first(source_root_fd)
-        };
-        PortableRestoreRequest request = {
-            .source_container_fd = source_root_fd,
-            .manifest = &m,
-            .destination_home_fd = home_fd,
-            .destination_home_path = home,
-            .destination_timestamp_policy = {0},
-            .owner_map = restore_owner_map(&m),
-            .skip_content_verification = skip_content_verification,
-            // The desktop run checked the payload before handing over (D89).
-            .backup_checked = console_restore_service(),
-            .confirm = restore_confirm,
-            .confirm_context = &confirmation,
-            .before_deferred = restore_before_deferred,
-            .before_deferred_context = &deferral,
-            .dconf_database_fd_out = &dconf_database_fd,
-            .dconf_loads_into_session = dconf_restore_session_loads(),
-            .session_running = dconf_restore_session_running(),
-            .left_out_containers =
-                leave_out_containers ? &left_out_containers : NULL
-        };
-        for (int index = 0; index < XDG_RESTORE_COUNT; index++)
-            request.destination_xdg_dirs[index] = xdg_dirs[index];
-        BackupCaptureReport capture_report;
-        backup_capture_report_init(&capture_report);
-        capture_report.sync_interval_bytes = BACKUP_SYNC_INTERVAL_BYTES;
-        RestoreProgressDisplay progress_display = {0};
-        int progress_installed = 0;
-        if (restore_progress_should_install())
-        {
-            capture_report.progress_cb = restore_report_progress;
-            capture_report.progress_userdata = &progress_display;
-            if (progress_ticker_start(&progress_display.ticker,
-                                      restore_ticker_redraw,
-                                      &progress_display) != 0)
-                print_warning("  Warning: progress stall redraw is unavailable: %s\n",
-                              strerror(errno));
-            progress_installed = 1;
-        }
-        request.capture_report = &capture_report;
-        RestoreProgressPhase progress_phase = {
-            .report = &capture_report,
-            .display = &progress_display,
-            .ticker_installed = &progress_installed
-        };
-        request.before_content_verification =
-            restore_before_content_verification;
-        request.before_content_verification_context = &progress_phase;
-        if (deferral.count != 0)
-        {
-            request.deferred_paths = deferral.paths;
-            request.deferred_path_count = deferral.count;
-        }
-        deferral.retire_progress = restore_before_content_verification;
-        deferral.progress = &progress_phase;
-        PortableRestoreReplayReport report;
-        PortableRestoreOutcome outcome =
-            portable_restore_orchestrate_at(&request, &report);
-
-        restore_progress_finish_phase(&progress_phase);
-
-        int had_portable_error = 0;
-        // Every entry was applied, so the dependent steps still run even
-        // when verification found differences; those are reported below.
-        int applied = outcome == PORTABLE_RESTORE_COMPLETE ||
-                      outcome == PORTABLE_RESTORE_VERIFICATION_FAILED;
-        if (applied)
-        {
-            if (leave_out_containers)
-                restore_podman_layers_json(home_fd, &had_portable_error);
-            restore_selinux_label_roots(&m, home,
-                                        (const char *const *)xdg_dirs,
-                                        &had_portable_error);
-            restore_dconf_settings(dconf_database_fd, home_fd, &m, home,
-                                   (const char *const *)xdg_dirs,
-                                   &had_portable_error);
-        }
-        // A dry run previews these, as a native restore's does.
-        if (applied || outcome == PORTABLE_RESTORE_DRY_RUN)
-        {
-            if (m.has_network_config)
-                restore_network_config(source_root_fd, &had_portable_error);
-            restore_system_lists(source_root_fd, &todo, &had_portable_error);
-            restore_login_keyring_todo(home_fd, &keyring_before, todo.stream);
-            restore_subid_todo(&request.owner_map, todo.stream);
-            restore_containers_todo(&left_out_containers, todo.stream);
-        }
-        if (dconf_database_fd >= 0)
-            close(dconf_database_fd);
-        printf("\n");
-        switch (outcome)
-        {
-            case PORTABLE_RESTORE_COMPLETE:
-            {
-                char item_phrase[64];
-                format_item_count_phrase(item_phrase, sizeof(item_phrase),
-                                         report.applied_count, "restored");
-                if (had_portable_error)
-                    printf("Restore finished with errors: %s, an optional restore step failed\n",
-                           item_phrase);
-                else
-                    print_success("Restore complete: %s\n", item_phrase);
-                if (report.verification_changed_count != 0)
-                    printf("%zu of them %s changed afterwards by other "
-                           "programs (listed above).\n",
-                           report.verification_changed_count,
-                           report.verification_changed_count == 1 ? "was"
-                                                                  : "were");
-                break;
-            }
-            case PORTABLE_RESTORE_DRY_RUN:
-            {
-                char item_phrase[64];
-                format_item_count_phrase(item_phrase, sizeof(item_phrase),
-                                         report.live_count,
-                                         "would be restored");
-                if (had_portable_error)
-                    printf("Dry run finished with errors: %s, an optional restore step failed\n",
-                           item_phrase);
-                else
-                    printf("Dry run complete: %s\n", item_phrase);
-                break;
-            }
-            case PORTABLE_RESTORE_CANCELLED:
-                if (confirmation.handed_over == 0)
-                    printf("Cancelled.\n");
-                break;
-            case PORTABLE_RESTORE_VERIFICATION_FAILED:
-            {
-                char item_phrase[64];
-                format_item_count_phrase(item_phrase, sizeof(item_phrase),
-                                         report.applied_count, "restored");
-                printf("Restore finished with errors: %s, %zu differ%s from "
-                       "the backup (listed above)\n",
-                       item_phrase, report.verification_failed_count,
-                       report.verification_failed_count == 1 ? "s" : "");
-                break;
-            }
-            case PORTABLE_RESTORE_ERROR:
-            default:
-            {
-                char reason[256];
-                char detail[sizeof(reason) + 4U] = "";
-                if (replay_failure_reason_format(&report, reason,
-                                                 sizeof(reason)) == 1)
-                    (void)snprintf(detail, sizeof(detail), " (%s)", reason);
-                if (report.failed_root_id[0] != '\0')
-                    printf("Restore finished with errors at %s:%s: %zu applied, %zu failed%s\n",
-                           report.failed_root_id,
-                           report.failed_logical_path[0] != '\0'
-                               ? report.failed_logical_path : ".",
-                           report.applied_count, report.failed_count, detail);
-                else
-                    printf("Restore finished with errors: %zu applied, %zu failed%s\n",
-                           report.applied_count, report.failed_count, detail);
-                break;
-            }
-        }
-        if (report.preserved_local_state_count != 0)
-            printf("Left %zu locally authoritative destination file%s "
-                   "untouched.\n",
-                   report.preserved_local_state_count,
-                   report.preserved_local_state_count == 1 ? "" : "s");
-        if (report.live_state_kept_count != 0)
-            printf("Left %zu file%s that running desktop services had "
-                   "already written in place.\n",
-                   report.live_state_kept_count,
-                   report.live_state_kept_count == 1 ? "" : "s");
-        if (report.deferred_skipped_count != 0)
-            printf("Left out %zu settings file%s of applications that stayed "
-                   "open; close them and run the same restore again to put "
-                   "%s back.\n",
-                   report.deferred_skipped_count,
-                   report.deferred_skipped_count == 1 ? "" : "s",
-                   report.deferred_skipped_count == 1 ? "it" : "them");
-        if (report.left_out_count != 0)
-            printf("Left out %zu item%s of podman's container state, which "
-                   "would not work on this system.\n", report.left_out_count,
-                   report.left_out_count == 1 ? "" : "s");
-        if (report.skipped_security_xattr_count != 0)
-            printf("Skipped %zu security.* attribute(s) that the destination "
-                   "could not apply.\n",
-                   report.skipped_security_xattr_count);
-        restore_todo_finish(&todo, source);
-        podman_containers_free(&left_out_containers);
-        free_xdg_dirs(xdg_dirs);
-        manifest_free(&m);
-        close(home_fd);
-        close(source_root_fd);
-        if (outcome == PORTABLE_RESTORE_ERROR ||
-            outcome == PORTABLE_RESTORE_VERIFICATION_FAILED ||
-            had_portable_error || confirmation.handed_over < 0)
-            return MIGR_EXIT_FAILURE;
-        // Items another program changed after restore are not failures, but
-        // like a backup whose source changed, the run says so (D67).
-        return report.verification_changed_count != 0 ? MIGR_EXIT_CHANGED
-                                                      : MIGR_EXIT_OK;
-    }
-
-    if (mst == MANIFEST_STATUS_VALID &&
-        validate_v1_payloads(source_root_fd, &m) != 0)
-    {
-        manifest_free(&m);
-        close(home_fd);
-        close(source_root_fd);
-        return MIGR_EXIT_FAILURE;
-    }
-
-    // The destination map walks the whole payload, which takes a while from
-    // a USB drive: the line that counts the metadata inventory counts it too.
-    InventoryProgress inventory_progress = {0};
-    int show_inventory =
-        isatty(STDOUT_FILENO) &&
-        clock_gettime(CLOCK_MONOTONIC, &inventory_progress.started_at) == 0;
-    RestoreTargetMap target_map = {0};
-    if (mst == MANIFEST_STATUS_VALID &&
-        restore_target_map_build(source_root_fd, home, home_fd, &m,
-                                 &target_map,
-                                 show_inventory ? inventory_progress_item
-                                                : NULL,
-                                 &inventory_progress) != 0)
-    {
-        restore_target_map_free(&target_map);
-        manifest_free(&m);
-        close(home_fd);
-        close(source_root_fd);
-        return MIGR_EXIT_FAILURE;
-    }
-
-    CloneContext ctx = {
-        .operation = CLONE_RESTORE,
-        .representation = CLONE_NATIVE_TREE,
-        .owner_map = mst == MANIFEST_STATUS_VALID ? restore_owner_map(&m)
-                                                 : (OwnerMap){0}
-    };
-    BackupCaptureReport capture_report;
-    backup_capture_report_init(&capture_report);
-    capture_report.sync_interval_bytes = BACKUP_SYNC_INTERVAL_BYTES;
-    NativeRestoreEstimate restore_estimate;
-    native_restore_estimate_init(&restore_estimate);
-    MetadataProfiles metadata_profiles;
-    metadata_profiles_init(&metadata_profiles);
-    RestoreTimestampAnchors timestamp_anchors;
-    restore_timestamp_anchors_init(&timestamp_anchors);
-    RestoreProgressDisplay progress_display = {0};
-    int progress_installed = 0;
-    RestoreProgressPhase progress_phase = {
-        .report = &capture_report,
-        .display = &progress_display,
-        .ticker_installed = &progress_installed
-    };
-    RestoreDeferral open_settings = {
-        .retire_progress = restore_before_content_verification,
-        .progress = &progress_phase
-    };
-    NativeDeferral deferral = { .settings = &open_settings };
-    RestoreTodo todo = {0};
-    int left_out_deferred = 0;
-    int result = MIGR_EXIT_FAILURE;
-    NativeLeftOut left_out = {0};
-    int leave_out_containers = mst == MANIFEST_STATUS_VALID &&
-                               restore_leaves_out_containers(&m, home);
-    if (leave_out_containers)
-    {
-        if (native_left_out_build(source_root_fd, &m, &left_out) != 0)
-        {
-            print_error("Error: Could not read the backup's podman state: "
-                        "%s\n", strerror(errno));
-            goto cleanup;
-        }
-        ctx.left_out_paths = (const char *const *)left_out.paths;
-        ctx.left_out_count = left_out.count;
-    }
-
-    if (show_inventory)
-    {
-        restore_estimate.on_item = inventory_progress_item;
-        restore_estimate.on_item_context = &inventory_progress;
-    }
-    RestoreNativeStatus metadata_inventory_status;
-    if (mst == MANIFEST_STATUS_VALID)
-        metadata_inventory_status = restore_v1_metadata_inventory(
-            source_root_fd, &m, &target_map, &ctx, &metadata_profiles,
-            &timestamp_anchors, &restore_estimate);
-    else
-        metadata_inventory_status = restore_legacy_metadata_inventory(
-            source, source_root_fd, home, home_fd, &ctx, &metadata_profiles,
-            &timestamp_anchors, &restore_estimate);
-    if (restore_estimate.on_item != NULL &&
-        metadata_inventory_status == RESTORE_NATIVE_OK)
-        inventory_progress_render(&inventory_progress, restore_estimate.items,
-                                  1);
-    progress_line_end();
-    int network_config_needs_privilege =
-        mst == MANIFEST_STATUS_VALID && m.has_network_config &&
-        restore_network_config_would_write(source_root_fd);
-    if (metadata_inventory_status != RESTORE_NATIVE_OK)
-    {
-        // Without root, the kernel refuses the no-atime read of a file
-        // another user owns: the restore needs root, which the privilege
-        // refusal says in terms the user can act on (D38).
-        if (metadata_inventory_status != RESTORE_NATIVE_SOURCE_SAFE_READ)
-            print_error("  No destination was changed.\n");
-        else if (restore_privilege_preflight(1, network_config_needs_privilege) == 0)
-            report_source_safe_read_refusal("native restore payload", NULL);
-        native_restore_estimate_free(&restore_estimate);
-        goto cleanup;
-    }
-    int space_refused = restore_space_preflight(
-        home_fd, home, restore_estimate.estimated_bytes,
-        restore_estimate.had_error) != 0;
-    native_restore_estimate_free(&restore_estimate);
-    if (space_refused)
-        goto cleanup;
-    metadata_profiles_report(&metadata_profiles);
-
-    // Runs before consent and before any destination mutation, covering both
-    // v1 and legacy manifests: metadata_inventory_status above already built
-    // metadata_profiles (including foreign_owner_count) for whichever of the
-    // two ran, so this needs no extra pass over the payload. Kept after the
-    // informational metadata_profiles_report() above so a refusal is
-    // preceded by the same privilege-relevant profile detail an accepted
-    // restore would have shown.
-    if (dry_run)
-        restore_privilege_dry_run_note();
-    else if (restore_privilege_preflight(metadata_profiles.foreign_owner_count,
-                                         network_config_needs_privilege) != 0)
-        goto cleanup;
-
-    if (dry_run)
-        printf("Dry run mode enabled. No changes will be made.\n");
-    else
-    {
-        restore_defer_running_writers(&open_settings);
-        RestoreConfirmation confirmation = {
-            .deferral = &open_settings,
-            .source = source,
-            .skip_content_verification = skip_content_verification,
-            .update_first = restore_update_first(source_root_fd)
-        };
-        if (!restore_confirm(&confirmation))
-        {
-            if (confirmation.handed_over == 0)
-                printf("Cancelled.\n");
-            result = confirmation.handed_over < 0 ? MIGR_EXIT_FAILURE
-                                                  : MIGR_EXIT_OK;
-            goto cleanup;
-        }
-    }
-
-    printf("\n");
-
-    int had_error = 0;
-    size_t skipped_security_xattrs = 0;
-
-    if (!dry_run)
-    {
-        int probe_fd = -1;
-        if (restore_timestamp_anchor_probe(&timestamp_anchors, &probe_fd) != 0)
-        {
-            int err = errno;
-            char place[PATH_MAX];
-            describe_path_at(probe_fd, "", place, sizeof(place));
-            print_error("Error: Could not check how precisely %s keeps file "
-                        "times: %s\n", place, strerror(err));
-            print_error("  No destination was changed.\n");
-            goto cleanup;
-        }
-        // ctx's own timestamp_policy_configured/nsec_exact are never read for
-        // an actual apply: restore_item_at() always builds its own
-        // per-destination-anchor copy from timestamp_anchors before using it.
-        MetadataProbeFailure probe_failure;
-        if (metadata_profiles_probe(&metadata_profiles,
-                                    (MetadataTimestampPolicy){
-                                        .nsec_exact = 0,
-                                        .configured = 1
-                                    }, &probe_failure) != 0)
-        {
-            metadata_probe_failure_print(&probe_failure, 0,
-                                         "No destination was changed.");
-            goto cleanup;
-        }
-        ctx.metadata_preflight_done = 1;
-        ctx.inode_map = native_inode_map_create();
-        if (ctx.inode_map == NULL)
-        {
-            print_error("Error: Could not initialize native hardlink restore tracking: %s\n",
-                        strerror(errno));
-            goto cleanup;
-        }
-
-        FailedItem seed_failure = {0};
-        int seed_status = mst == MANIFEST_STATUS_VALID
-            ? seed_native_restore_v1_hardlink_map(
-                  source, source_root_fd, &m, &target_map, &ctx,
-                  &timestamp_anchors, &seed_failure)
-            : seed_native_restore_legacy_hardlink_map(
-                  source, source_root_fd, home, home_fd, &ctx,
-                  &timestamp_anchors, &seed_failure);
-        if (seed_status != 0)
-        {
-            print_step_failure(&seed_failure.step,
-                               "Error: Could not find the hardlinks already "
-                               "restored, at %s", seed_failure.path);
-            goto cleanup;
-        }
-    }
-
-    if (restore_progress_should_install())
-    {
-        capture_report.progress_cb = restore_report_progress;
-        capture_report.progress_userdata = &progress_display;
-        if (progress_ticker_start(&progress_display.ticker,
-                                  restore_ticker_redraw,
-                                  &progress_display) != 0)
-            print_warning("  Warning: progress stall redraw is unavailable: %s\n",
-                          strerror(errno));
-        progress_installed = 1;
-    }
-
-    if (mst == MANIFEST_STATUS_VALID)
-    {
-        restore_v1(source, source_root_fd, &ctx, &m, &target_map, home_fd,
-                   &had_error, dry_run ? NULL : &deferral,
-                   &timestamp_anchors,
-                   &skipped_security_xattrs, &capture_report,
-                   target_map.order);
-    }
-    else
-    {
-        if (restore_legacy(source, source_root_fd, home, home_fd, &ctx,
-                           &had_error, dry_run ? NULL : &deferral,
-                           &timestamp_anchors,
-                           &skipped_security_xattrs, &capture_report) != 0)
-            goto cleanup;
-    }
-    if (!dry_run)
-        left_out_deferred = restore_native_deferred(
-            &ctx, source_root_fd, home_fd, &deferral, &had_error,
-            &timestamp_anchors, &skipped_security_xattrs, &capture_report);
-
-    restore_progress_finish_phase(&progress_phase);
-
-    native_inode_map_free(ctx.inode_map);
-    ctx.inode_map = NULL;
-
-    if (!dry_run && mst == MANIFEST_STATUS_VALID)
-    {
-        const char *xdg_dirs[XDG_KEY_COUNT];
-        native_xdg_dirs(&m, &target_map, xdg_dirs);
-        restore_native_rewrite_home(home_fd, home, &m, xdg_dirs, &had_error);
-        if (leave_out_containers)
-            restore_podman_layers_json(home_fd, &had_error);
-        restore_selinux_label_roots(&m, home, xdg_dirs, &had_error);
-        int dconf_database_fd = native_dconf_database_fd(source_root_fd, &m);
-        restore_dconf_settings(dconf_database_fd, home_fd, &m, home, xdg_dirs,
-                               &had_error);
-        if (dconf_database_fd >= 0)
-            close(dconf_database_fd);
-    }
-    else if (mst != MANIFEST_STATUS_VALID)
-    {
-        // An unversioned backup records no roots; its folders are in home.
-        const char *legacy_home = home;
-        restore_selinux_labels(&legacy_home, 1, &had_error);
-    }
-    if (mst == MANIFEST_STATUS_VALID && m.has_network_config)
-        restore_network_config(source_root_fd, &had_error);
-    restore_system_lists(source_root_fd, &todo, &had_error);
-    restore_login_keyring_todo(home_fd, &keyring_before, todo.stream);
-    restore_subid_todo(&ctx.owner_map, todo.stream);
-    restore_containers_todo(&left_out.containers, todo.stream);
-
-    printf("\n");
-    char item_phrase[64];
-    format_item_count_phrase(item_phrase, sizeof(item_phrase),
-                             capture_report.items,
-                             dry_run ? "would be restored" : "restored");
-    if (dry_run && had_error)
-        printf("Dry run finished with errors: %s, some items failed validation\n",
-               item_phrase);
-    else if (dry_run)
-        printf("Dry run complete: %s\n", item_phrase);
-    else if (had_error)
-        printf("Restore finished with errors: %s, some items failed\n",
-               item_phrase);
-    else
-        print_success("Restore complete: %s\n", item_phrase);
-    if (left_out_deferred)
-        native_deferral_print_left_out(&deferral);
-    if (skipped_security_xattrs != 0)
-        printf("Skipped %zu security.* attribute(s) that the destination "
-               "could not apply.\n", skipped_security_xattrs);
-    restore_todo_finish(&todo, source);
-    result = had_error ? MIGR_EXIT_FAILURE : MIGR_EXIT_OK;
-
-cleanup:
-    if (progress_installed)
-        restore_progress_stop_ticker(&progress_display);
-    native_left_out_free(&left_out);
-    free(deferral.items);
-    native_inode_map_free(ctx.inode_map);
-    ctx.inode_map = NULL;
-    metadata_profiles_free(&metadata_profiles);
-    restore_timestamp_anchors_free(&timestamp_anchors);
-    if (restore_target_map_free(&target_map) != 0)
-        result = MIGR_EXIT_FAILURE;
-    manifest_free(&m);
-    close(home_fd);
-    close(source_root_fd);
-    return result;
+        return restore_portable(source, source_root_fd, home, home_fd, &m,
+                                &keyring_before, skip_content_verification);
+    return restore_native(source, source_root_fd, home, home_fd, mst, &m,
+                          &keyring_before, skip_content_verification);
 }
 
 int restore(const char *source)
