@@ -4897,6 +4897,54 @@ static void test_open_application_settings_are_backed_up_last(int portable)
     remove_tree(home);
 }
 
+// Rewrites the file at context whenever a portable capture's progress names
+// GNOME's file metadata, as a desktop does while it is read.
+static void rewrite_live_state_on_progress(off_t bytes_copied,
+                                           off_t bytes_unchanged,
+                                           off_t estimated_total,
+                                           const char *current_path,
+                                           void *context)
+{
+    (void)bytes_copied;
+    (void)bytes_unchanged;
+    (void)estimated_total;
+    if (current_path != NULL &&
+        strcmp(current_path, "gvfs-metadata/home") == 0)
+        write_file((const char *)context, "rewritten while read");
+}
+
+// Live desktop state that changes while it is read is kept as read, and the
+// summary says so once.
+static void test_portable_backup_notes_changing_live_state(void)
+{
+    printf(BLUE "::" NC " production: a portable backup notes live desktop state that changed\n");
+    char home[PATH_MAX], metadata[PATH_MAX], file[PATH_MAX], target[PATH_MAX];
+    fresh_mkdtemp(home, sizeof(home), "plan_live_state_home");
+    setenv("HOME", home, 1);
+    join_path(metadata, sizeof(metadata), home, ".local/share/gvfs-metadata");
+    mkdir_p(metadata);
+    join_path(file, sizeof(file), metadata, "home");
+    write_file(file, "metadata as first read");
+    fresh_mkdtemp(target, sizeof(target), "plan_live_state_target");
+
+    dry_run = 0;
+    backup_test_force_portable_representation(1);
+    backup_test_set_progress_hook(rewrite_live_state_on_progress, file);
+    char *no_paths[] = { NULL };
+    char output[16384];
+    int rc = run_backup_capturing(target, BACKUP_CRITICAL, no_paths, output,
+                                  sizeof(output));
+    backup_test_set_progress_hook(NULL, NULL);
+    backup_test_force_portable_representation(0);
+    check(rc == 0 &&
+              strstr(output, "Note: live desktop state (such as GNOME's file "
+                             "metadata) changed 1 time during the "
+                             "backup") != NULL,
+          "the change is counted, not listed as an error");
+    remove_tree(target);
+    remove_tree(home);
+}
+
 // Every root inside an open application's settings waits, and the
 // announcement lists them all.
 static void test_open_application_defers_several_roots(void)
@@ -7258,6 +7306,7 @@ int main(void)
     test_open_application_settings_are_backed_up_last(0);
     test_open_application_settings_are_backed_up_last(1);
     test_open_application_defers_several_roots();
+    test_portable_backup_notes_changing_live_state();
     test_backup_leaves_another_install_alone();
     test_backup_names_a_partial_left_without_a_manifest();
     test_failed_update_keeps_the_finished_backup();
