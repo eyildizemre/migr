@@ -432,7 +432,7 @@ static int build_builtin_roots(const char *home_real, BackupMode mode, RootBuild
     char *xdg_dirs[XDG_KEY_COUNT] = { NULL };
     if (xdg_resolve(home_real, xdg_keys, xdg_fallbacks, xdg_dirs, XDG_KEY_COUNT) != 0)
     {
-        print_error("Error: HOME path too long to resolve user directories\n");
+        xdg_resolve_print_error(home_real);
         for (int i = 0; i < XDG_KEY_COUNT; i++)
             free(xdg_dirs[i]);
         return -1;

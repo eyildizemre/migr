@@ -950,6 +950,32 @@ static void test_dispatch_routes_legacy_xdg_manifest_to_legacy(void)
     remove_tree(home);
 }
 
+// A user-dirs.dirs that cannot be read stops a legacy restore, which names
+// the file and why.
+static void test_legacy_restore_names_an_unreadable_user_dirs_file(void)
+{
+    printf(BLUE "::" NC " restore dispatch: an unreadable user-dirs.dirs is named as the cause\n");
+
+    char source[PATH_MAX], home[PATH_MAX], config[PATH_MAX];
+    char expected[PATH_MAX + 64], output[8192];
+    fresh_mkdtemp(source, sizeof(source), "dispatch_userdirs_src");
+    fresh_mkdtemp(home, sizeof(home), "dispatch_userdirs_home");
+    setenv("HOME", home, 1);
+    join_path(config, sizeof(config), home, ".config/user-dirs.dirs");
+    mkdir_p(config);
+    write_payload_file(source, ".", "note.txt", "irrelevant");
+
+    int rc = run_restore_capturing(source, output, sizeof(output));
+    snprintf(expected, sizeof(expected), "Error: Could not read %s: Is a "
+             "directory", config);
+    check(rc != 0 && strstr(output, expected) != NULL &&
+              strstr(output, "HOME path too long") == NULL,
+          "the restore stops and names the file it cannot read");
+
+    remove_tree(source);
+    remove_tree(home);
+}
+
 // A legacy XDG folder's name in the backup is the recorded one or the
 // destination's last component; an empty one names no folder, not the
 // backup itself.
@@ -6915,6 +6941,7 @@ int main(int argc, char *argv[])
     test_dispatch_routes_missing_manifest_to_legacy();
     test_dispatch_routes_legacy_xdg_manifest_to_legacy();
     test_legacy_restore_never_takes_the_whole_backup_as_a_folder();
+    test_legacy_restore_names_an_unreadable_user_dirs_file();
     test_dispatch_refuses_unknown_version();
     test_dispatch_refuses_malformed_v1();
     test_dispatch_refuses_partial_source();

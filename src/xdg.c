@@ -26,14 +26,14 @@ int xdg_resolve(const char *home,
 
     char config[PATH_MAX];
     FILE *f = NULL;
-    int read_failed = 0;
+    int err = 0;
     if (path_join(config, sizeof(config), home, ".config/user-dirs.dirs") != 0)
-        read_failed = 1;
+        err = ENAMETOOLONG;
     else
     {
         f = fopen(config, "r");
         if (f == NULL && errno != ENOENT)
-            read_failed = 1;
+            err = errno;
     }
     if (f != NULL)
     {
@@ -84,35 +84,51 @@ int xdg_resolve(const char *home,
                     while (rn > 1 && resolved[rn - 1] == '/')
                         resolved[--rn] = '\0';
                     out[i] = strdup(resolved);
-                    if (out[i] == NULL)
-                        read_failed = 1;
+                    if (out[i] == NULL && err == 0)
+                        err = ENOMEM;
                 }
                 break;
             }
         }
-        if (ferror(f))
-            read_failed = 1;
+        if (ferror(f) && err == 0)
+            err = errno != 0 ? errno : EIO;
         fclose(f);
     }
 
-    if (read_failed)
+    if (err != 0)
+    {
+        errno = err;
         return -1;
+    }
 
     // Fill any key not found in the config with the English default. Every path
     // must stay absolute: a bare relative name would resolve against the caller's
     // CWD, so if even home/<fallback> overflows PATH_MAX we leave the entry NULL
     // and report failure instead of storing something unsafe.
-    int ok = 1;
     for (int i = 0; i < n; i++)
     {
         if (out[i] == NULL)
         {
             char fallback[PATH_MAX];
             if (path_join(fallback, sizeof(fallback), home, fallbacks[i]) != 0)
-                ok = 0;
+                err = ENAMETOOLONG;
             else if ((out[i] = strdup(fallback)) == NULL)
-                ok = 0;
+                err = ENOMEM;
         }
     }
-    return ok ? 0 : -1;
+    if (err != 0)
+    {
+        errno = err;
+        return -1;
+    }
+    return 0;
+}
+
+void xdg_resolve_print_error(const char *home)
+{
+    if (errno == ENAMETOOLONG)
+        print_error("Error: HOME path too long to resolve user directories\n");
+    else
+        print_error("Error: Could not read %s/.config/user-dirs.dirs: %s\n",
+                    home, strerror(errno));
 }

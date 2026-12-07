@@ -39,12 +39,19 @@ extern const char * const xdg_fallbacks[XDG_KEY_COUNT];
  * @param out       Caller-supplied array of n char* pointers; filled with malloc'd absolute paths,
  *                  without a trailing slash.
  * @param n         Number of entries in keys, fallbacks, and out.
- * @return 0 if every entry resolved to an absolute path, -1 if any could not.
+ * @return 0 if every entry resolved to an absolute path, -1 with errno set if
+ *         any could not: ENAMETOOLONG for a path past PATH_MAX, the read's own
+ *         error for a config file that cannot be read, ENOMEM.
  */
 int xdg_resolve(const char *home,
                 const char * const *keys,
                 const char * const *fallbacks,
                 char **out,
                 int n);
+
+/**
+ * Prints why xdg_resolve() failed, from the errno it left.
+ */
+void xdg_resolve_print_error(const char *home);
 
 #endif

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,7 +125,7 @@ static void test_config_path_overflow_is_reported(void)
 
     char *out[XDG_KEY_COUNT];
     int rc = xdg_resolve(home, xdg_keys, xdg_fallbacks, out, XDG_KEY_COUNT);
-    check(rc == -1,
+    check(rc == -1 && errno == ENAMETOOLONG,
           "a HOME too long for the config path but not the fallback is reported as failure");
     check(dirs_all_null(out, XDG_KEY_COUNT),
           "config path overflow is not converted into fallback paths");
@@ -153,7 +154,8 @@ static void test_config_open_failure_is_reported(void)
     {
         char *out[XDG_KEY_COUNT];
         int rc = xdg_resolve(home, xdg_keys, xdg_fallbacks, out, XDG_KEY_COUNT);
-        check(rc == -1, "non-ENOENT config open failure is reported");
+        check(rc == -1 && errno == ENOTDIR,
+              "non-ENOENT config open failure is reported with its cause");
         check(dirs_all_null(out, XDG_KEY_COUNT),
               "config open failure is not converted into fallback paths");
         free_dirs(out, XDG_KEY_COUNT);
@@ -277,7 +279,8 @@ static void test_stream_read_failure_is_reported(void)
     {
         char *out[XDG_KEY_COUNT];
         int rc = xdg_resolve(home, xdg_keys, xdg_fallbacks, out, XDG_KEY_COUNT);
-        check(rc == -1, "stream read failure is reported");
+        check(rc == -1 && errno == EISDIR,
+              "stream read failure is reported with its cause");
 
         check(dirs_all_null(out, XDG_KEY_COUNT),
               "stream failure is not converted into fallback paths");

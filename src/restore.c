@@ -2478,7 +2478,7 @@ static int restore_legacy(const char *source, int source_root_fd, const char *ho
     char *xdg_dirs[XDG_RESTORE_COUNT];
     if (xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs, XDG_RESTORE_COUNT) != 0)
     {
-        print_error("Error: HOME path too long to resolve user directories\n");
+        xdg_resolve_print_error(home);
         free_xdg_dirs(xdg_dirs);
         *had_error = 1;
         return -1;
@@ -2872,8 +2872,7 @@ static int seed_native_restore_legacy_hardlink_map(
     if (xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
                     XDG_RESTORE_COUNT) != 0)
     {
-        failed_item_note(failed_item, home, "find its user folders",
-                         ENAMETOOLONG);
+        failed_item_note(failed_item, home, "find its user folders", errno);
         free_xdg_dirs(xdg_dirs);
         return -1;
     }
@@ -3559,7 +3558,7 @@ static int restore_target_map_build(int source_root_fd,
                 if (xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
                                 XDG_RESTORE_COUNT) != 0)
                 {
-                    print_error("Error: HOME path too long to resolve user directories\n");
+                    xdg_resolve_print_error(home);
                     goto fail;
                 }
                 xdg_ready = 1;
@@ -3710,8 +3709,8 @@ static RestoreNativeStatus restore_legacy_metadata_inventory(
     if (xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
                     XDG_RESTORE_COUNT) != 0)
     {
+        xdg_resolve_print_error(home);
         free_xdg_dirs(xdg_dirs);
-        print_error("Error: HOME path too long to resolve user directories\n");
         return RESTORE_NATIVE_ERROR;
     }
 
@@ -4086,7 +4085,7 @@ int restore_with_options(const char *source, const RestoreOptions *options)
             xdg_resolve(home, xdg_keys, xdg_fallbacks, xdg_dirs,
                         XDG_RESTORE_COUNT) != 0)
         {
-            print_error("Error: HOME path too long to resolve user directories\n");
+            xdg_resolve_print_error(home);
             free_xdg_dirs(xdg_dirs);
             manifest_free(&m);
             close(home_fd);
