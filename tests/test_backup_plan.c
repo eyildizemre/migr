@@ -3252,6 +3252,19 @@ static void test_include_network_config_backup(void)
               strstr(operational_output, "sudo") == NULL &&
               strstr(operational_output, "Root privileges") == NULL,
           "a non-permission backend failure does not claim sudo is the remedy");
+    // A refusal after migr-static was opened closes it again.
+    make_static_sibling_fixture();
+    operational_rc = run_backup_capturing_with_options(
+        operational_target, BACKUP_EXPLICIT_PATHS, paths, 1, 1,
+        operational_output, sizeof(operational_output));
+    if (unlink("tests/migr-static") != 0)
+    {
+        printf(RED "fixture: could not remove tests/migr-static" NC "\n");
+        exit(1);
+    }
+    check(operational_rc == 2 && directory_empty(operational_target) &&
+              strstr(operational_output, "cannot read") != NULL,
+          "with --include-self too, the backend failure refuses the same way");
     unlink(not_directory);
     remove_tree(operational_target);
 
