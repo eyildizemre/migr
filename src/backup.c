@@ -4109,6 +4109,62 @@ static void backup_write_controls(int container_fd, BackupMode mode,
     }
 }
 
+// Publishes a finished backup: the "Finalizing" line, the removal of the
+// damaged-files list, a portable journal read back from the drive, and the
+// rename to the final name. -1 when it is not published, after saying why.
+static int backup_publish(BackupContainer *container,
+                          CloneRepresentation repr, const char *target,
+                          int recopy_unread)
+{
+    printf("Finalizing (syncing to disk)...\n");
+    // Every damaged file on the list was copied again.
+    if (!recopy_unread && recopy_list_remove(container_root_fd(container)) != 0)
+        print_warning("Warning: could not remove the list of damaged files "
+                      "(%s) from the backup: %s; the next update copies them "
+                      "again.\n", CONTAINER_RECOPY_NAME, strerror(errno));
+    if (repr == CLONE_PORTABLE_SIDECAR)
+    {
+        uint64_t valid_bytes = 0;
+        uint64_t file_bytes = 0;
+        int readback = backup_sidecar_readback(container_root_fd(container),
+                                               &valid_bytes, &file_bytes);
+        if (readback != 0)
+        {
+            if (readback > 0)
+                print_error("Error: the backup journal (%s) read back from %s "
+                            "is damaged at byte %ju of %ju: the drive did not "
+                            "keep what was written\n",
+                            SIDECAR_SLOT_NAME, target, (uintmax_t)valid_bytes,
+                            (uintmax_t)file_bytes);
+            else
+                print_error("Error: could not read the backup journal (%s) "
+                            "back from %s: %s\n",
+                            SIDECAR_SLOT_NAME, target, strerror(errno));
+            printf("The backup was not published and cannot be restored or "
+                   "resumed. Remove %s/%s and back up again, preferably to a "
+                   "different drive.\n",
+                   target, container_current_name(container));
+            return -1;
+        }
+    }
+    ContainerStatus final_status = container_finalize(container);
+    if (final_status != CONTAINER_OK)
+    {
+        if (final_status == CONTAINER_ERR_FINAL_EXISTS)
+            print_error("Error: a completed backup already occupies this container's final name\n");
+        else if (final_status == CONTAINER_ERR_NOREPLACE)
+            print_error("Error: %s does not support the atomic rename migr publishes backups with\n", target);
+        else
+            print_error("Error: Could not publish the completed backup container: %s\n",
+                        strerror(errno));
+
+        printf("Incomplete backup kept for resume: %s/%s\n",
+               target, container_current_name(container));
+        return -1;
+    }
+    return 0;
+}
+
 static int backup_run(const char *target_arg, BackupMode mode,
                       BackupPlan plan, const SelectionPlan *selection,
                       int include_self, int include_network_config)
@@ -4725,51 +4781,8 @@ static int backup_run(const char *target_arg, BackupMode mode,
         goto finish;
     }
 
-    printf("Finalizing (syncing to disk)...\n");
-    // Every damaged file on the list was copied again.
-    if (!recopy_unread && recopy_list_remove(container_root_fd(&container)) != 0)
-        print_warning("Warning: could not remove the list of damaged files "
-                      "(%s) from the backup: %s; the next update copies them "
-                      "again.\n", CONTAINER_RECOPY_NAME, strerror(errno));
-    if (repr == CLONE_PORTABLE_SIDECAR)
+    if (backup_publish(&container, repr, target, recopy_unread) != 0)
     {
-        uint64_t valid_bytes = 0;
-        uint64_t file_bytes = 0;
-        int readback = backup_sidecar_readback(container_root_fd(&container),
-                                               &valid_bytes, &file_bytes);
-        if (readback != 0)
-        {
-            if (readback > 0)
-                print_error("Error: the backup journal (%s) read back from %s "
-                            "is damaged at byte %ju of %ju: the drive did not "
-                            "keep what was written\n",
-                            SIDECAR_SLOT_NAME, target, (uintmax_t)valid_bytes,
-                            (uintmax_t)file_bytes);
-            else
-                print_error("Error: could not read the backup journal (%s) "
-                            "back from %s: %s\n",
-                            SIDECAR_SLOT_NAME, target, strerror(errno));
-            printf("The backup was not published and cannot be restored or "
-                   "resumed. Remove %s/%s and back up again, preferably to a "
-                   "different drive.\n",
-                   target, container_current_name(&container));
-            finish_result = MIGR_EXIT_FAILURE;
-            goto finish;
-        }
-    }
-    ContainerStatus final_status = container_finalize(&container);
-    if (final_status != CONTAINER_OK)
-    {
-        if (final_status == CONTAINER_ERR_FINAL_EXISTS)
-            print_error("Error: a completed backup already occupies this container's final name\n");
-        else if (final_status == CONTAINER_ERR_NOREPLACE)
-            print_error("Error: %s does not support the atomic rename migr publishes backups with\n", target);
-        else
-            print_error("Error: Could not publish the completed backup container: %s\n",
-                        strerror(errno));
-
-        printf("Incomplete backup kept for resume: %s/%s\n",
-               target, container_current_name(&container));
         finish_result = MIGR_EXIT_FAILURE;
         goto finish;
     }
