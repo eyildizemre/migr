@@ -3402,7 +3402,8 @@ static int backup_target_is_container(int target_fd, const char *target)
 // its parent to already provide. So when target doesn't exist yet (the
 // common first-time-use case), fall back to opening its parent instead of
 // leaving the whole preview silently skipped; *out_used_parent tells the
-// caller which one it got, for an accurate preview note.
+// caller which one it got, for an accurate preview note. backup_run() has
+// trimmed target's trailing slashes.
 static int open_advisory_probe_fd(const char *target, int *out_used_parent)
 {
     *out_used_parent = 0;
@@ -3413,9 +3414,6 @@ static int open_advisory_probe_fd(const char *target, int *out_used_parent)
     char *copy = strdup(target);
     if (copy == NULL)
         return -1;
-    size_t len = strlen(copy);
-    while (len > 1 && copy[len - 1] == '/')
-        copy[--len] = '\0';
     char *slash = strrchr(copy, '/');
     const char *parent;
     if (slash == NULL)
