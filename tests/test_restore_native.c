@@ -1126,6 +1126,15 @@ static void test_reports_the_failed_item_with_errno(void)
               strcmp(report.failed_operation, "open it for writing") == 0 &&
               report.failure_errno == EACCES,
           "the file that could not be written is named with errno");
+    check(restore_native_at_report(&RESTORE_CTX, source_fd, "folder",
+                                   dest_fd, "locked/missing/folder", &report,
+                                   NULL) != 0 &&
+              strcmp(report.failed_logical_path, "folder") == 0 &&
+              report.failed_operation != NULL &&
+              strcmp(report.failed_operation,
+                     "create the folders above it") == 0 &&
+              report.failure_errno == EACCES,
+          "a folder above it that cannot be made is named with errno");
 
     check(chmod(locked, 0755) == 0, "fixture: make the place writable again");
     close(source_fd);
