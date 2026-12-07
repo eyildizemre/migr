@@ -3643,6 +3643,60 @@ static void test_dry_run_names_xdg_aliases(void)
     remove_tree(home);
 }
 
+// A dry run to a destination that does not exist yet previews the
+// filesystem of the folder it would be made in.
+static void test_dry_run_to_a_missing_target(void)
+{
+    printf(BLUE "::" NC " production: a dry run to a missing target previews the folder above it\n");
+    char home[PATH_MAX], source[PATH_MAX], parent[PATH_MAX], cwd[PATH_MAX];
+    fresh_mkdtemp(home, sizeof(home), "plan_missing_target_home");
+    setenv("HOME", home, 1);
+    join_path(source, sizeof(source), home, "source");
+    mkdir_p(source);
+    fresh_mkdtemp(parent, sizeof(parent), "plan_missing_target_parent");
+    char *paths[] = { source, NULL };
+    const char *note = "does not exist yet; the preview below reflects its "
+                       "parent directory's filesystem";
+    char output[8192];
+
+    if (getcwd(cwd, sizeof(cwd)) == NULL || chdir(parent) != 0)
+    {
+        printf(RED "fixture: could not enter the target's folder" NC "\n");
+        exit(1);
+    }
+    dry_run = 1;
+    int rc = run_backup_capturing("missing", BACKUP_EXPLICIT_PATHS, paths,
+                                  output, sizeof(output));
+    dry_run = 0;
+    if (chdir(cwd) != 0)
+    {
+        printf(RED "fixture: could not return to the test folder" NC "\n");
+        exit(1);
+    }
+    check(rc == 0 && strstr(output, note) != NULL && directory_empty(parent),
+          "a name without a folder previews the current folder and creates "
+          "nothing");
+
+    // The folder above is /, where only root may write: the preview cannot
+    // probe it, as the backup could not create the target there.
+    if (geteuid() != 0)
+    {
+        char top[PATH_MAX];
+        snprintf(top, sizeof(top), "/migr-test-missing-%ld", (long)getpid());
+        dry_run = 1;
+        rc = run_backup_capturing(top, BACKUP_EXPLICIT_PATHS, paths, output,
+                                  sizeof(output));
+        dry_run = 0;
+        check(rc == 2 && strstr(output, note) != NULL &&
+                  strstr(output, "could not probe the destination "
+                                 "filesystem") != NULL &&
+                  access(top, F_OK) != 0,
+              "a target at the top level previews /");
+    }
+    remove_tree(parent);
+    remove_tree(home);
+}
+
 static void test_destination_space_refusals(void)
 {
     printf(BLUE "::" NC " destination space and scoped backups: refusals and limits\n");
@@ -7069,6 +7123,7 @@ int main(void)
     test_include_network_config_backup();
     test_target_that_cannot_be_a_folder();
     test_dry_run_names_xdg_aliases();
+    test_dry_run_to_a_missing_target();
     test_destination_space_refusals();
     test_update_names_what_a_narrower_run_drops();
     test_dry_run_without_network_configuration();
