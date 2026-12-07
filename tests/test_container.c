@@ -195,6 +195,40 @@ static void test_reserve_partial_collision_advances_suffix(void)
     fresh_test_root();
 }
 
+// The plain partial an earlier run left without a manifest is told apart
+// from one a live run holds and from one with a manifest.
+static void test_plain_partial_unusable(void)
+{
+    printf(BLUE "::" NC " container: a plain partial without a manifest, held by nobody, is unusable\n");
+    fresh_test_root();
+    int root_fd = open(test_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char name[CONTAINER_NAME_MAX];
+    check(root_fd >= 0 && !container_plain_partial_unusable(root_fd, OWNER, name),
+          "no partial is not an unusable one");
+
+    BackupContainer held;
+    check(container_reserve(test_root, OWNER, FIXED_TIME, &held) == CONTAINER_OK &&
+              held.suffix == 0,
+          "fixture: reserve the plain name");
+    check(!container_plain_partial_unusable(root_fd, OWNER, name),
+          "a partial a live run holds is not unusable");
+    container_close(&held);
+    check(container_plain_partial_unusable(root_fd, OWNER, name) &&
+              strcmp(name, "migr-" OWNER ".partial") == 0,
+          "the partial left without a manifest is unusable and named");
+
+    char manifest_path[PATH_MAX];
+    snprintf(manifest_path, sizeof(manifest_path), "%s/%s/manifest.txt",
+             test_root, name);
+    write_raw(manifest_path, "VERSION=1\n");
+    check(!container_plain_partial_unusable(root_fd, OWNER, name),
+          "a partial with a manifest is not unusable");
+
+    if (root_fd >= 0)
+        close(root_fd);
+    fresh_test_root();
+}
+
 static void test_reserve_sanitizes_the_owner(void)
 {
     printf(BLUE "::" NC " container: owner characters some filesystems reject become '_'\n");
@@ -1667,6 +1701,7 @@ int main(void)
 
     test_reserve_generates_expected_stamp();
     test_reserve_partial_collision_advances_suffix();
+    test_plain_partial_unusable();
     test_reserve_sanitizes_the_owner();
     test_reserve_fd_is_anchored();
     test_reserve_final_collision_advances_suffix();

@@ -6435,6 +6435,38 @@ static void test_backup_leaves_another_install_alone(void)
     remove_tree(target);
 }
 
+// A partial an earlier run left without a manifest is named as such, not
+// as another install's backup.
+static void test_backup_names_a_partial_left_without_a_manifest(void)
+{
+    printf(BLUE "::" NC " production: a partial left without a manifest is named as unusable\n");
+
+    char home[PATH_MAX], target[PATH_MAX], file[PATH_MAX];
+    char partial[PATH_MAX + 16], expected[sizeof(partial) + 80], output[8192];
+    fresh_mkdtemp(home, sizeof(home), "plan_home");
+    setenv("HOME", home, 1);
+    join_path(file, sizeof(file), home, "file.txt");
+    write_file(file, "content");
+    fresh_mkdtemp(target, sizeof(target), "plan_target");
+    snprintf(partial, sizeof(partial), "%s/migr-%s.partial", target,
+             invoker_name());
+    mkdir_p(partial);
+    char *paths[] = { file, NULL };
+    dry_run = 0;
+
+    int rc = run_backup_capturing(target, BACKUP_EXPLICIT_PATHS, paths,
+                                  output, sizeof(output));
+    snprintf(expected, sizeof(expected), "Note: %s, left by an earlier run, "
+             "has no manifest and cannot be resumed", partial);
+    check(rc == 0 && count_final_containers(target) == 1 &&
+              strstr(output, expected) != NULL &&
+              strstr(output, "belongs to another install") == NULL,
+          "the backup goes on under a dated name and names the old partial");
+
+    remove_tree(home);
+    remove_tree(target);
+}
+
 static void test_dangling_builtin_dotfile_is_captured_not_silently_dropped(void)
 {
     printf(BLUE "::" NC " production: a dangling built-in dotfile symlink is actually captured, not silently dropped\n");
@@ -7080,6 +7112,7 @@ int main(void)
     test_open_application_settings_are_backed_up_last(0);
     test_open_application_settings_are_backed_up_last(1);
     test_backup_leaves_another_install_alone();
+    test_backup_names_a_partial_left_without_a_manifest();
     test_failed_update_keeps_the_finished_backup();
     test_update_failing_after_adoption_gives_the_name_back();
     test_backup_resumes_a_partial_without_data();

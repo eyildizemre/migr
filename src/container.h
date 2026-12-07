@@ -162,6 +162,17 @@ int container_survey_fd(int dest_root_fd, const char *owner,
                         ContainerSurvey *out);
 
 /**
+ * @brief Whether owner's partial under its plain name is one an earlier run
+ * left without a manifest: no live process holds it, and it cannot be
+ * resumed, as nothing tells whose backup it is.
+ *
+ * @param name_out Receives that partial's leaf name.
+ * @return Non-zero if it is, 0 if it is not or could not be examined.
+ */
+int container_plain_partial_unusable(int dest_root_fd, const char *owner,
+                                     char name_out[CONTAINER_NAME_MAX]);
+
+/**
  * @brief container_adopt_fd(), also taking the finished backup named
  * other_name (a leaf name) when it was taken by another install in the same
  * format, as the user chose (docs/DECISIONS.md D88). It is adopted like this

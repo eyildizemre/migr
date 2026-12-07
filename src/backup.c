@@ -4268,7 +4268,14 @@ static int backup_run(const char *target_arg, BackupMode mode,
                         target, strerror(errno));
             goto fail_pre_container;
         }
-        if (container.suffix != 0)
+        char unusable[CONTAINER_NAME_MAX];
+        if (container.suffix != 0 &&
+            container_plain_partial_unusable(target_fd, invoker_name(),
+                                             unusable))
+            printf("Note: %s/%s, left by an earlier run, has no manifest and "
+                   "cannot be resumed; it is left alone, and this one is %s. "
+                   "Remove it.\n\n", target, unusable, container.final_name);
+        else if (container.suffix != 0)
             printf("Note: a backup under %s already has this user's name but "
                    "belongs to another install (or is in use); it is left "
                    "alone, and this one is %s.\n\n",

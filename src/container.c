@@ -490,6 +490,25 @@ int container_survey_fd(int dest_root_fd, const char *owner,
     return result;
 }
 
+int container_plain_partial_unusable(int dest_root_fd, const char *owner,
+                                     char name_out[CONTAINER_NAME_MAX])
+{
+    char base[CONTAINER_NAME_MAX], final_name[CONTAINER_NAME_MAX];
+    build_base(owner, base);
+    if (build_names(base, 0, 0, final_name, name_out) != 0)
+        return 0;
+    int fd = openat(dest_root_fd, name_out,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    int unusable = flock(fd, LOCK_EX | LOCK_NB) == 0 &&
+                   fstatat(fd, "manifest.txt", &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+                   errno == ENOENT;
+    close(fd);
+    return unusable;
+}
+
 // container_adopt_fd(), also taking other_name, when not NULL, as a finished
 // backup of another install in the same format.
 static ContainerStatus adopt_fd(int dest_root_fd, const char *owner,
