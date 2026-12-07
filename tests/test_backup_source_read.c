@@ -35,7 +35,6 @@
 enum { CHILD_SKIP = 77 };
 
 static int failures;
-static int skips;
 
 static int has_effective_cap_chown(void);
 static int has_effective_cap_fowner(void);
@@ -55,7 +54,6 @@ static void check_result(int condition, const char *label)
 static void skip_case(const char *label, const char *reason)
 {
     printf("  " YELLOW "-" NC " %s skipped: %s\n", label, reason);
-    skips++;
 }
 
 static void fatal(const char *message)

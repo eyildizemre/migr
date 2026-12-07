@@ -63,7 +63,6 @@ void restore_test_set_progress_force(int force);
 enum { CHILD_SKIP = 77 };
 
 static int failures = 0;
-static int skips = 0;
 
 static int file_content_is(const char *path, const char *content);
 static void write_file_mode(const char *path, const char *content, mode_t mode);
@@ -189,7 +188,6 @@ static int package_privilege_probe(char *const argv[], void *context)
 static void skip_case(const char *label, const char *reason)
 {
     printf("  " YELLOW "-" NC " %s skipped: %s\n", label, reason);
-    skips++;
 }
 
 static int find_nobody(uid_t *uid, gid_t *gid)
