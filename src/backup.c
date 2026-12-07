@@ -3934,6 +3934,181 @@ static int backup_sidecar_readback(int container_fd, uint64_t *valid_bytes,
                ? 0 : 1;
 }
 
+// The container's control files, written for this run or cleared: the
+// lists restore acts on, whatever failed before them, then the copy of migr
+// and the network configuration, once nothing has failed. *self_fd is
+// closed and set to -1 once copied.
+static void backup_write_controls(int container_fd, BackupMode mode,
+                                  int include_self, int *self_fd,
+                                  CloneRepresentation repr,
+                                  int include_network_config,
+                                  unsigned int present_mask,
+                                  unsigned int *processed_mask,
+                                  int *had_error)
+{
+    // packages.txt is a migr-owned control artifact, not a payload root, so
+    // it stays at the container root. Restore acts on whichever one it
+    // finds without re-deriving the backup's scope, so this slot must
+    // always end up matching this invocation: a fresh list for a scope that
+    // exports one, and demonstrably empty for a scope that does not.
+    // Anything else -- a stale list inside an adopted container, or one
+    // planted there -- would otherwise be published and later replayed.
+    if (mode == BACKUP_EXPLICIT_PATHS)
+    {
+        if (packages_clear_at(container_fd, "packages.txt") != 0)
+        {
+            print_error("Error: could not clear packages.txt from the backup container: %s\n",
+                        strerror(errno));
+            *had_error = 1;
+        }
+    }
+    else
+    {
+        printf("\nPackages\n");
+        // A system without a package list is a warning; a list the
+        // destination could not store, or a slot that could not be made
+        // safe, is an error.
+        int pkg = packages_at(container_fd, "packages.txt");
+        if (pkg < 0)
+        {
+            print_error("Error: could not write packages.txt into the "
+                        "backup container: %s\n", strerror(errno));
+            *had_error = 1;
+        }
+        else if (pkg > 0)
+        {
+            print_warning("  Warning: no package list was written for this backup.\n");
+        }
+    }
+
+    // The VS Code snapshot follows the same scoped-vs-explicit ownership
+    // rule for container controls: explicit backups make no inventory
+    // assumptions, and an adopted partial must not publish a stale list.
+    if (mode == BACKUP_EXPLICIT_PATHS)
+    {
+        if (packages_clear_at(container_fd, "vs-code-extensions.txt") != 0)
+        {
+            print_error("Error: could not clear vs-code-extensions.txt from "
+                        "the backup container: %s\n", strerror(errno));
+            *had_error = 1;
+        }
+    }
+    else
+    {
+        printf("\nVS Code Extensions\n");
+        char *extensions = collect_vscode_extensions();
+        int vscode = write_container_text_file_at(
+            container_fd, "vs-code-extensions.txt", extensions);
+        free(extensions);
+
+        if (vscode < 0)
+        {
+            print_error("Error: could not write vs-code-extensions.txt "
+                        "into the backup container: %s\n",
+                        strerror(errno));
+            *had_error = 1;
+        }
+        else if (vscode > 0)
+        {
+            printf("  Note: no VS Code extension list was captured for this backup.\n");
+        }
+        else
+        {
+            printf("Saved VS Code extension list to vs-code-extensions.txt\n");
+        }
+    }
+
+    // Group memberships and Flatpak applications follow the same rule:
+    // restore acts on whatever groups.txt and flatpak-apps.txt list.
+    size_t lines = 0;
+    if (mode == BACKUP_EXPLICIT_PATHS)
+    {
+        if (backup_save_list_at(container_fd, "groups.txt", NULL,
+                                &lines) < 0 ||
+            backup_save_list_at(container_fd, "flatpak-apps.txt", NULL,
+                                &lines) < 0)
+            *had_error = 1;
+    }
+    else
+    {
+        printf("\nGroups\n");
+        errno = 0;
+        char *groups = backup_collect_groups();
+        int groups_errno = errno;
+        int saved = backup_save_list_at(container_fd, "groups.txt",
+                                        groups, &lines);
+        if (saved < 0)
+            *had_error = 1;
+        else if (saved > 0)
+            print_warning("  Warning: group memberships were not saved "
+                          "for this backup: %s.\n",
+                          groups_errno != 0
+                              ? strerror(groups_errno)
+                              : "the user is not in the local account "
+                                "or group files");
+        else
+            printf("Saved %zu group membership%s to groups.txt\n",
+                   lines, lines == 1 ? "" : "s");
+
+        printf("\nFlatpak Applications\n");
+        saved = backup_save_list_at(container_fd, "flatpak-apps.txt",
+                                    flatpak_apps_collect(), &lines);
+        if (saved < 0)
+            *had_error = 1;
+        else if (saved > 0)
+            printf("  Note: no system-wide Flatpak applications were "
+                   "found.\n");
+        else
+            printf("Saved %zu Flatpak application%s to "
+                   "flatpak-apps.txt\n", lines, lines == 1 ? "" : "s");
+    }
+
+    if (!*had_error)
+    {
+        if (include_self)
+        {
+            if (copy_self_binary_at(container_fd, *self_fd, repr) != 0)
+            {
+                print_error("Error: could not copy the bundled migr binary into "
+                            "the backup container: %s\n", strerror(errno));
+                *had_error = 1;
+            }
+            else
+            {
+                close(*self_fd);
+                *self_fd = -1;
+            }
+        }
+        else if (self_binary_clear_at(container_fd) != 0)
+        {
+            print_error("Error: could not clear a stale bundled migr binary "
+                        "from the backup container: %s\n", strerror(errno));
+            *had_error = 1;
+        }
+    }
+
+    if (!*had_error)
+    {
+        if (include_network_config)
+        {
+            if (copy_network_config_at(container_fd, repr,
+                                       present_mask,
+                                       processed_mask) != 0)
+            {
+                print_error("Error: could not copy network configuration "
+                            "into the backup container: %s\n", strerror(errno));
+                *had_error = 1;
+            }
+        }
+        else if (network_config_clear_at(container_fd) != 0)
+        {
+            print_error("Error: could not clear stale network configuration "
+                        "from the backup container: %s\n", strerror(errno));
+            *had_error = 1;
+        }
+    }
+}
+
 static int backup_run(const char *target_arg, BackupMode mode,
                       BackupPlan plan, const SelectionPlan *selection,
                       int include_self, int include_network_config)
@@ -4523,167 +4698,10 @@ static int backup_run(const char *target_arg, BackupMode mode,
             print_warning("Warning: could not remove %s/ from the backup: "
                           "%s\n", CONTAINER_STAGING_NAME, strerror(errno));
 
-        // packages.txt is a migr-owned control artifact, not a payload root, so
-        // it stays at the container root. Restore acts on whichever one it
-        // finds without re-deriving the backup's scope, so this slot must
-        // always end up matching this invocation: a fresh list for a scope that
-        // exports one, and demonstrably empty for a scope that does not.
-        // Anything else -- a stale list inside an adopted container, or one
-        // planted there -- would otherwise be published and later replayed.
-        if (mode == BACKUP_EXPLICIT_PATHS)
-        {
-            if (packages_clear_at(container_fd, "packages.txt") != 0)
-            {
-                print_error("Error: could not clear packages.txt from the backup container: %s\n",
-                            strerror(errno));
-                had_error = 1;
-            }
-        }
-        else
-        {
-            printf("\nPackages\n");
-            // A system without a package list is a warning; a list the
-            // destination could not store, or a slot that could not be made
-            // safe, is an error.
-            int pkg = packages_at(container_fd, "packages.txt");
-            if (pkg < 0)
-            {
-                print_error("Error: could not write packages.txt into the "
-                            "backup container: %s\n", strerror(errno));
-                had_error = 1;
-            }
-            else if (pkg > 0)
-            {
-                print_warning("  Warning: no package list was written for this backup.\n");
-            }
-        }
-
-        // The VS Code snapshot follows the same scoped-vs-explicit ownership
-        // rule for container controls: explicit backups make no inventory
-        // assumptions, and an adopted partial must not publish a stale list.
-        if (mode == BACKUP_EXPLICIT_PATHS)
-        {
-            if (packages_clear_at(container_fd, "vs-code-extensions.txt") != 0)
-            {
-                print_error("Error: could not clear vs-code-extensions.txt from "
-                            "the backup container: %s\n", strerror(errno));
-                had_error = 1;
-            }
-        }
-        else
-        {
-            printf("\nVS Code Extensions\n");
-            char *extensions = collect_vscode_extensions();
-            int vscode = write_container_text_file_at(
-                container_fd, "vs-code-extensions.txt", extensions);
-            free(extensions);
-
-            if (vscode < 0)
-            {
-                print_error("Error: could not write vs-code-extensions.txt "
-                            "into the backup container: %s\n",
-                            strerror(errno));
-                had_error = 1;
-            }
-            else if (vscode > 0)
-            {
-                printf("  Note: no VS Code extension list was captured for this backup.\n");
-            }
-            else
-            {
-                printf("Saved VS Code extension list to vs-code-extensions.txt\n");
-            }
-        }
-
-        // Group memberships and Flatpak applications follow the same rule:
-        // restore acts on whatever groups.txt and flatpak-apps.txt list.
-        size_t lines = 0;
-        if (mode == BACKUP_EXPLICIT_PATHS)
-        {
-            if (backup_save_list_at(container_fd, "groups.txt", NULL,
-                                    &lines) < 0 ||
-                backup_save_list_at(container_fd, "flatpak-apps.txt", NULL,
-                                    &lines) < 0)
-                had_error = 1;
-        }
-        else
-        {
-            printf("\nGroups\n");
-            errno = 0;
-            char *groups = backup_collect_groups();
-            int groups_errno = errno;
-            int saved = backup_save_list_at(container_fd, "groups.txt",
-                                            groups, &lines);
-            if (saved < 0)
-                had_error = 1;
-            else if (saved > 0)
-                print_warning("  Warning: group memberships were not saved "
-                              "for this backup: %s.\n",
-                              groups_errno != 0
-                                  ? strerror(groups_errno)
-                                  : "the user is not in the local account "
-                                    "or group files");
-            else
-                printf("Saved %zu group membership%s to groups.txt\n",
-                       lines, lines == 1 ? "" : "s");
-
-            printf("\nFlatpak Applications\n");
-            saved = backup_save_list_at(container_fd, "flatpak-apps.txt",
-                                        flatpak_apps_collect(), &lines);
-            if (saved < 0)
-                had_error = 1;
-            else if (saved > 0)
-                printf("  Note: no system-wide Flatpak applications were "
-                       "found.\n");
-            else
-                printf("Saved %zu Flatpak application%s to "
-                       "flatpak-apps.txt\n", lines, lines == 1 ? "" : "s");
-        }
-
-        if (!had_error)
-        {
-            if (include_self)
-            {
-                if (copy_self_binary_at(container_fd, self_fd, repr) != 0)
-                {
-                    print_error("Error: could not copy the bundled migr binary into "
-                                "the backup container: %s\n", strerror(errno));
-                    had_error = 1;
-                }
-                else
-                {
-                    close(self_fd);
-                    self_fd = -1;
-                }
-            }
-            else if (self_binary_clear_at(container_fd) != 0)
-            {
-                print_error("Error: could not clear a stale bundled migr binary "
-                            "from the backup container: %s\n", strerror(errno));
-                had_error = 1;
-            }
-        }
-
-        if (!had_error)
-        {
-            if (include_network_config)
-            {
-                if (copy_network_config_at(container_fd, repr,
-                                           network_config_present_mask,
-                                           &network_config_processed_mask) != 0)
-                {
-                    print_error("Error: could not copy network configuration "
-                                "into the backup container: %s\n", strerror(errno));
-                    had_error = 1;
-                }
-            }
-            else if (network_config_clear_at(container_fd) != 0)
-            {
-                print_error("Error: could not clear stale network configuration "
-                            "from the backup container: %s\n", strerror(errno));
-                had_error = 1;
-            }
-        }
+        backup_write_controls(container_fd, mode, include_self, &self_fd, repr,
+                              include_network_config,
+                              network_config_present_mask,
+                              &network_config_processed_mask, &had_error);
     }
 
     printf("\n");
