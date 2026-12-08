@@ -1,0 +1,65 @@
+# bash completion for migr                                 -*- shell-script -*-
+
+_migr()
+{
+    local cur prev words cword
+    _init_completion || return
+
+    local commands="report backup restore verify repair conf help"
+    local command="" i
+    for ((i = 1; i < cword; i++)); do
+        if [[ ${words[i]} != -* ]]; then
+            command=${words[i]}
+            break
+        fi
+    done
+
+    # Each command offers only the options migr accepts with it.
+    local options
+    case $command in
+        "" | report)
+            options="--critical --comprehensive -s --summary --max-depth=
+                     -v --verbose -h --help --version"
+            ;;
+        backup)
+            options="--critical --comprehensive --include-self
+                     --include-network-config -n --dry-run -v --verbose
+                     -h --help"
+            ;;
+        restore)
+            options="--no-verify -n --dry-run -v --verbose -h --help"
+            ;;
+        verify | repair)
+            options="-v --verbose -h --help"
+            ;;
+        conf)
+            options="-h --help"
+            ;;
+        *)
+            return
+            ;;
+    esac
+
+    if [[ $cur == --max-depth=* ]]; then
+        return
+    fi
+    if [[ $cur == -* ]]; then
+        COMPREPLY=($(compgen -W "$options" -- "$cur"))
+        [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
+        return
+    fi
+
+    case $command in
+        "")
+            COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+            ;;
+        backup)
+            # The destination, then any paths to back up.
+            _filedir
+            ;;
+        restore | verify | repair)
+            _filedir -d
+            ;;
+    esac
+} &&
+    complete -F _migr migr

@@ -36,6 +36,8 @@ make test
 %doc README.md
 %{_bindir}/migr
 %{_bindir}/migr-static
+%{_mandir}/man1/migr.1*
+%{_datadir}/bash-completion/completions/migr
 
 %changelog
 * Wed Oct 21 2026 Emre Yıldız <eyildizemre@proton.me> - 0.4.0-1

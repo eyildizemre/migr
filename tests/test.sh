@@ -2887,11 +2887,84 @@ test_install() {
         exit 1
     fi
     assert_succeeds_with "migr " "$installed" --version
-    make -C .. --no-print-directory uninstall DESTDIR="$root" PREFIX=/usr >/dev/null
-    if [ ! -e "$installed" ]; then
-        echo -e "  ${GREEN}✓${NC} make uninstall removes it."
+    local man_page="$root/usr/share/man/man1/migr.1"
+    local completion="$root/usr/share/bash-completion/completions/migr"
+    if [ -f "$man_page" ] && [ -f "$completion" ]; then
+        echo -e "  ${GREEN}✓${NC} The man page and bash completion are installed."
     else
-        echo -e "  ${RED}✗${NC} make uninstall left $installed"
+        echo -e "  ${RED}✗${NC} make install left out the man page or bash completion"
+        exit 1
+    fi
+    make -C .. --no-print-directory uninstall DESTDIR="$root" PREFIX=/usr >/dev/null
+    if [ ! -e "$installed" ] && [ ! -e "$man_page" ] && [ ! -e "$completion" ]; then
+        echo -e "  ${GREEN}✓${NC} make uninstall removes them."
+    else
+        echo -e "  ${RED}✗${NC} make uninstall left a file under $root"
+        exit 1
+    fi
+}
+
+# The options and commands of --help, one per line.
+cli_options() {
+    grep -oE -- '(^|[][ ,"(|])--?[a-z][a-z-]*' | grep -oE -- '--?[a-z][a-z-]*' |
+        sort -u
+}
+
+# The man page and the bash completion name the commands and options that
+# --help does, and no others, so neither falls behind a change to migr's
+# command line.
+test_cli_docs() {
+    echo -e "${BLUE}::${NC} Phase 20: the man page and bash completion match --help"
+    local help man completion
+    help=$("$MIGR" --help)
+    man=$(sed 's/\\-/-/g' ../docs/migr.1)
+    completion=$(grep -oz 'options="[^"]*"' ../completions/migr | tr '\0' '\n')
+
+    local expected found name
+    expected=$(cli_options <<<"$help")
+    for name in "man page" completion; do
+        if [ "$name" = "man page" ]; then
+            found=$(cli_options <<<"$man")
+        else
+            found=$(sed 's/options=//' <<<"$completion" | cli_options)
+        fi
+        if [ "$found" = "$expected" ]; then
+            echo -e "  ${GREEN}✓${NC} The $name names the options --help does."
+        else
+            echo -e "  ${RED}✗${NC} The $name and --help name other options:"
+            diff <(echo "$expected") <(echo "$found") || true
+            exit 1
+        fi
+    done
+
+    expected=$(sed -n '/^Commands:/,/^$/p' <<<"$help" | awk 'NF { print $1 }' |
+        grep -v '^Commands:$' | sort)
+    local man_commands completion_commands
+    man_commands=$(sed -n '/^\.SH COMMANDS/,/^\.SH OPTIONS/p' <<<"$man" |
+        awk 'prev == ".TP" { gsub(/"/, "", $2); print $2 } { prev = $1 }' | sort)
+    completion_commands=$(sed -n 's/^ *local commands="\(.*\)"$/\1/p' \
+        ../completions/migr | tr ' ' '\n' | sort)
+    if [ "$man_commands" = "$expected" ] && [ "$completion_commands" = "$expected" ]; then
+        echo -e "  ${GREEN}✓${NC} Both name the commands --help does."
+    else
+        echo -e "  ${RED}✗${NC} The commands differ: --help, man page, completion:"
+        echo "$expected" | tr '\n' ' '; echo
+        echo "$man_commands" | tr '\n' ' '; echo
+        echo "$completion_commands" | tr '\n' ' '; echo
+        exit 1
+    fi
+
+    if ! command -v groff >/dev/null 2>&1; then
+        echo -e "  ${BLUE}↷${NC} skipped: groff is not available to check the man page."
+        return
+    fi
+    local warnings
+    warnings=$(groff -man -ww -z ../docs/migr.1 2>&1)
+    if [ -z "$warnings" ]; then
+        echo -e "  ${GREEN}✓${NC} groff finds nothing to warn about in the man page."
+    else
+        echo -e "  ${RED}✗${NC} groff warns about the man page:"
+        echo "$warnings"
         exit 1
     fi
 }
@@ -2922,4 +2995,5 @@ test_casefold_name_equivalence
 test_btrfs_snapshot_capture
 test_staging_on_a_full_destination
 test_install
+test_cli_docs
 echo -e "${GREEN}all tests passed${NC}"

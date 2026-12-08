@@ -703,15 +703,20 @@ fault-sweep: $(TEST_MIGR_UNPRIVILEGED) $(FAULT_SHIM)
 # has its own target because building it needs a static C library.
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+BASHCOMPDIR ?= $(PREFIX)/share/bash-completion/completions
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
+	install -Dm644 docs/migr.1 $(DESTDIR)$(MANDIR)/man1/migr.1
+	install -Dm644 completions/migr $(DESTDIR)$(BASHCOMPDIR)/migr
 
 install-static: $(STATIC_TARGET)
 	install -Dm755 $(STATIC_TARGET) $(DESTDIR)$(BINDIR)/$(STATIC_TARGET)
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(TARGET) $(DESTDIR)$(BINDIR)/$(STATIC_TARGET)
+	rm -f $(DESTDIR)$(MANDIR)/man1/migr.1 $(DESTDIR)$(BASHCOMPDIR)/migr
 
 clean:
 	rm -rf $(FUZZ_OBJ_DIR)

@@ -1,0 +1,371 @@
+.TH MIGR 1 "" migr "User Commands"
+.SH NAME
+migr \- move your home, packages, and settings to a new Linux install
+.SH SYNOPSIS
+.B migr
+.RB [ report ]
+.RB [ \-\-critical | \-\-comprehensive ]
+.RB [ \-s ]
+.RB [ \-v ]
+.RB [ \-\-max\-depth=\c
+.IR N ]
+.br
+.B sudo migr backup
+.I PATH
+.RB [ \-\-critical | \-\-comprehensive | \c
+.IR PATH ...]
+.RB [ \-\-include\-self ]
+.RB [ \-\-include\-network\-config ]
+.RB [ \-n ]
+.RB [ \-v ]
+.br
+.B sudo migr restore
+.RI [ SOURCE ]
+.RB [ \-\-no\-verify ]
+.RB [ \-n ]
+.RB [ \-v ]
+.br
+.B migr verify
+.RI [ SOURCE ]
+.br
+.B migr repair
+.RI [ SOURCE ]
+.br
+.B migr conf
+.br
+.B migr help
+.SH DESCRIPTION
+.B migr
+backs up a home folder, the packages installed in it, and the desktop
+settings to a drive, and restores them on a newly installed system, of the
+same distribution or another one.
+A backup is a folder named
+.BI migr\- user
+under the destination.
+.PP
+On a filesystem that keeps Linux metadata (ext4, btrfs, xfs, f2fs) the backup
+is a plain copy of the files, with their owners, permissions, times,
+extended attributes, and hardlinks.
+On exFAT, FAT32, or NTFS, names are encoded where the drive would reject them,
+and a journal beside the files,
+.IR sidecar.migr ,
+keeps the true names and the metadata.
+migr chooses the form by testing the destination.
+.PP
+.B backup
+and
+.B restore
+need root and are run with
+.BR sudo ;
+they work on the home of the user who ran
+.BR sudo .
+Their
+.B \-\-dry\-run
+previews and the other commands run without root.
+.SH COMMANDS
+.TP
+.B report
+Shows what a backup of the selected scope takes, its size, and the largest
+folders it leaves out.
+It is what
+.B migr
+does when given no command.
+.TP
+.BI "backup " PATH
+Backs up to the folder
+.IR PATH ,
+which it creates if it is missing.
+Paths listed after
+.I PATH
+are backed up exactly as given, and nothing else: no package, Flatpak, or
+group list.
+Before anything is written, migr checks that the backup fits on the drive and
+that the drive is not inside what it backs up, and asks before taking shell
+history files.
+A file that changes while it is read is read again; on btrfs the backup reads
+a read-only snapshot.
+An interrupted backup, named
+.IB migr\- user .partial
+while it runs, continues when the same command runs again.
+Backing up again to the same
+.I PATH
+updates the backup in place: only what changed is copied, and what was
+deleted leaves it.
+Before an update removes the parts the run does not select, migr lists them
+and asks.
+When the name holds another installation's backup, migr asks whether to
+update it; if not, the new backup is named
+.IB migr\- user \- YYYY\-MM\-DD\c
+\&.
+.TP
+.BR "restore " [\c
+.IR SOURCE ]
+Restores the backup at
+.I SOURCE
+into the home of the user who ran
+.BR sudo ,
+on a freshly installed system.
+It checks the whole backup and the destination, then asks once.
+It restores the files, replacing the ones the new system has at the same
+paths, then writes the network configuration, installs the packages and
+Flatpak applications the system lacks, and adds the user back to the groups
+the system has.
+What it cannot do is listed at the end with the command to run, and saved
+beside the backup as
+\fBmigr\-\fIuser\fB\-todo.txt\fR.
+Started from a terminal on the desktop, restore closes the desktop and
+continues on a text screen; the login screen comes back when it ends.
+From an exFAT, FAT32, or NTFS backup, it reads back every file it wrote.
+.TP
+.BR "verify " [\c
+.IR SOURCE ]
+Reads every file of the backup and compares it, without restoring anything.
+A backup on exFAT, FAT32, or NTFS is checked against the journal, on any
+system.
+A backup on a Linux filesystem is compared with the files of the system it
+was taken from, so run it there, before that system is replaced.
+.TP
+.BR "repair " [\c
+.IR SOURCE ]
+Mends, in place, a backup on exFAT, FAT32, or NTFS whose journal is damaged
+or misses records, when restore refuses it.
+It rebuilds the journal from what is left, recreates items whose records
+were lost from their files, and lists what it could not keep.
+It needs no room beyond the journal's own.
+Run
+.B verify
+afterwards, then restore again.
+.TP
+.B conf
+Opens
+.I migr.conf
+in an editor (see
+.BR "CONFIGURATION FILE" ),
+creating it from a template the first time.
+.TP
+.B help
+Shows the summary of commands and options.
+.PP
+Given no
+.IR SOURCE ,
+.BR restore ,
+.BR verify ,
+and
+.B repair
+use the backup in the current directory, or else the one that holds the
+running
+.B migr
+when it was copied there with
+.BR \-\-include\-self .
+.SH OPTIONS
+.TP
+.B \-\-critical
+The default scope: the user's folders, dotfiles and settings, browser
+profiles, and the package, Flatpak, and group lists
+.RB ( backup ,
+.BR report ).
+.TP
+.B \-\-comprehensive
+Everything
+.B \-\-critical
+covers, plus Videos and Music, taken after the rest
+.RB ( backup ,
+.BR report ).
+.TP
+.BR \-n ", " \-\-dry\-run
+Shows what would be done and changes nothing
+.RB ( backup ,
+.BR restore ).
+.TP
+.BR \-v ", " \-\-verbose
+Prints more: in a report, each item's path and the folders under it; in a
+backup or restore, each item as it starts.
+.TP
+.BR \-s ", " \-\-summary
+Prints only the total of the scope
+.RB ( report ).
+.TP
+.BI \-\-max\-depth= N
+Limits how deep a report lists the folders under each item; implies
+.B \-\-verbose
+.RB ( report ).
+.TP
+.B \-\-include\-self
+Puts a copy of migr in the backup, so the new system can run it before migr
+is installed there: the static
+.B migr\-static
+installed beside
+.B migr
+.RB ( backup ).
+.TP
+.B \-\-include\-network\-config
+Also backs up the NetworkManager, netplan, systemd\-networkd, wpa_supplicant,
+and netctl configuration, and the system crypto policy.
+These files can hold Wi\-Fi passwords and VPN keys in plain text
+.RB ( backup ).
+.TP
+.B \-\-no\-verify
+Skips reading back the restored files of an exFAT, FAT32, or NTFS backup
+.RB ( restore ).
+.TP
+.BR \-h ", " \-\-help
+Shows the summary of commands and options.
+.TP
+.B \-\-version
+Shows the version.
+.SH CONFIGURATION FILE
+.B report
+and a
+.B backup
+of a scope read
+.IR migr.conf ,
+which adds paths to the scopes or leaves them out.
+A backup of paths given on the command line does not read it, and
+.B restore
+follows the scope recorded in the backup.
+.PP
+The file has a section for each scope,
+.B [critical]
+and
+.BR [comprehensive] ,
+each with an
+.B [include]
+and an
+.B [exclude]
+subsection, each at most once.
+Every other line is a path in a subsection, a comment starting with
+.BR # ,
+or empty; leading and trailing blanks are ignored.
+Paths are relative to the home unless absolute.
+A path may be written in double quotes, where
+.BR \e\e ,
+.BR \e" ,
+.BR \en ,
+.BR \er ,
+.BR \et ,
+and
+.BI \ex HH
+stand for the characters they name.
+Includes of
+.B critical
+also apply to
+.BR comprehensive ;
+excludes apply only to their own scope, and an exclude wins over an include.
+.PP
+.EX
+[critical]
+    [include]
+    Games
+    [exclude]
+    Downloads/iso
+
+[comprehensive]
+    [include]
+
+    [exclude]
+    Videos/raw
+.EE
+.SH FILES
+.TP
+.I ~/.config/migr/migr.conf
+The scope configuration, under
+.B $XDG_CONFIG_HOME
+when that is set.
+.TP
+.IB PATH /migr\- user /
+A backup:
+.I manifest.txt
+records what was backed up, from where, and how;
+.I data/
+holds the files;
+.IR packages.txt ,
+.IR groups.txt ,
+.IR flatpak\-apps.txt ,
+and
+.I vs\-code\-extensions.txt
+list what restore installs or reports;
+.I sidecar.migr
+is the journal of a backup on exFAT, FAT32, or NTFS;
+.I network/
+and
+.I migr
+are there with
+.B \-\-include\-network\-config
+and
+.BR \-\-include\-self .
+.TP
+.IB PATH /migr\- user /logs/backup\- YYYY\-MM\-DD\-HHMMSS .log
+The log of a backup that ended with status 1 or 2: everything it printed,
+plus the full lists the terminal shows only examples of.
+The newest 10 are kept.
+.TP
+.IB ~/.local/state/migr/restore\- YYYY\-MM\-DD\-HHMMSS .log
+The log of such a restore, on the new system.
+.TP
+\fBmigr\-\fIuser\fB\-todo.txt\fR
+Beside the backup: what a restore left for the user to do.
+.TP
+.B migr\-static
+Beside the
+.B migr
+binary: the copy
+.B \-\-include\-self
+puts in the backup.
+.SH ENVIRONMENT
+.TP
+.B SUDO_UID
+Under
+.BR sudo ,
+whose home is backed up or restored into, read from
+.IR /etc/passwd .
+.TP
+.B HOME
+The home, when migr does not run under
+.BR sudo .
+.TP
+.B XDG_CONFIG_HOME
+Where
+.I migr.conf
+is, when set.
+.TP
+.BR EDITOR ", " VISUAL
+The editor
+.B conf
+runs, in this order;
+.B vi
+when neither is set.
+.TP
+.BR SUDO_USER ", " USER ", " LOGNAME
+The user name a new backup is named after, in this order.
+.SH EXIT STATUS
+.TP
+.B 0
+Completed as asked, or cancelled at the confirmation.
+.TP
+.B 1
+Completed, but something changed or differs, and the run lists it: files
+that changed while a backup read them, items a backup could not read,
+restored items another program changed afterwards, or items
+.B verify
+found different from their capture.
+.TP
+.B 2
+Failed or refused, including a wrong command line.
+.SH EXAMPLES
+.EX
+migr report
+sudo migr backup /mnt/usb
+sudo migr backup /mnt/usb \-\-comprehensive
+sudo migr backup /mnt/usb ~/Documents ~/Projects
+migr verify /mnt/usb/migr\-$USER
+sudo migr restore /mnt/usb/migr\-$USER
+.EE
+.SH SECURITY
+A backup is not signed or encrypted: anyone who can write to the drive can
+change what a restore brings back.
+Restore from a drive that has stayed in your hands.
+Report vulnerabilities privately, as
+.I SECURITY.md
+in the source describes.
+.SH SEE ALSO
+https://github.com/eyildizemre/migr
