@@ -1,7 +1,7 @@
 *.o
 *.d
-migr
-migr-static
+/migr
+/migr-static
 tests/test_*
 !tests/test_*.c
 !tests/test_*.sh
