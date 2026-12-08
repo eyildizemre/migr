@@ -1,5 +1,5 @@
 Name:           migr
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        Move your home, packages, and settings to a new Linux install
 License:        MIT
@@ -40,6 +40,15 @@ make test
 %{_datadir}/bash-completion/completions/migr
 
 %changelog
+* Tue Dec 08 2026 Emre Yıldız <eyildizemre@proton.me> - 0.4.1-1
+- Install a man page, migr(1), and bash completion
+- Restore an open app's settings that lie below a symlink, such as ~/.config
+- Restore a hardlinked file over the new system's own, such as ~/.bashrc
+- Show the package, Flatpak, and group lists in a portable restore's dry run
+- Keep an old backup's user folder with no name from taking the whole backup
+- Name a backup left without a manifest as unusable, not resumable
+- Build with Debian 12's gcc 12
+
 * Wed Oct 21 2026 Emre Yıldız <eyildizemre@proton.me> - 0.4.0-1
 - Mend a portable backup in place with migr repair, which takes no PATH now
 - Check in verify that a portable backup holds only what its journal records

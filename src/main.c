@@ -17,7 +17,7 @@
 #include "utils.h"
 #include "verify.h"
 
-#define MIGR_VERSION "0.4.0"
+#define MIGR_VERSION "0.4.1"
 
 /* Long-only options, outside the range of the short option letters. */
 enum { OPT_VERSION = 256 };
